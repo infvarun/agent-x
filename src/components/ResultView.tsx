@@ -1,0 +1,1262 @@
+import { lazy, Suspense, useEffect, useState } from "react";
+import {
+  downloadAuthenticatedFile,
+  fetchAuthenticatedBlobUrl,
+  fetchAuthenticatedText,
+  formatBytes,
+} from "../api";
+import type {
+  AgentActivityItem,
+  ApprovalDecision,
+  Artifact,
+  BrowserFrameData,
+  ChatAttachment,
+  CopilotMode,
+  DqlResultData,
+  MetricSeries,
+  PendingAction,
+  SessionFile,
+  SqlResultData,
+  ToolTraceItem,
+} from "../types";
+import { Icon, type Glyph } from "./Icons";
+import { TelemetryChart } from "./TelemetryChart";
+
+const MarkdownBody = lazy(() => import("./MarkdownBody"));
+
+const RESULT_TABS = ["Overview", "Table", "Chart", "Diagram", "Browser", "Files"] as const;
+type ResultTab = (typeof RESULT_TABS)[number];
+
+export interface ActiveTurnView {
+  prompt: string;
+  content: string;
+  mode: CopilotMode;
+  model: string;
+  agent?: string;
+  agentSlug?: string;
+  skill: string;
+  file: string;
+  diagram: string[];
+  toolTrace: ToolTraceItem[];
+  activities: AgentActivityItem[];
+  sessionPermissions: string[];
+  artifacts: Artifact[];
+  actions: PendingAction[];
+  files: SessionFile[];
+  streaming: boolean;
+  error?: string | null;
+}
+
+function activityGlyph(icon?: string): Glyph {
+  const map: Record<string, Glyph> = {
+    star: "star",
+    ticket: "ticket",
+    activity: "activity",
+    terminal: "terminal",
+    sliders: "sliders",
+    layout: "layout",
+    globe: "globe",
+    shield: "shield",
+    file: "file",
+    alert: "alert",
+    sparkle: "sparkle",
+    check: "check",
+    database: "database",
+    book: "book",
+    team: "team",
+    app: "app",
+  };
+  return map[icon || ""] ?? "sparkle";
+}
+
+export function CopilotActivityTimeline({
+  activities,
+  streaming,
+  agentName,
+}: {
+  activities: AgentActivityItem[];
+  streaming: boolean;
+  agentName: string;
+}) {
+  const [expanded, setExpanded] = useState(true);
+
+  if (!activities.length && !streaming) return null;
+
+  return (
+    <div className="copilot-timeline" role="region" aria-label="Copilot execution steps">
+      <button
+        type="button"
+        className="copilot-timeline-head"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          {streaming ? (
+            <Icon name="loader" size={14} className="spin" />
+          ) : (
+            <Icon name="sparkle" size={14} />
+          )}
+          <strong style={{ fontSize: 12.5, color: "var(--ink-deep)" }}>
+            {streaming ? `${agentName} is thinking & running tools…` : `Copilot execution trace`}
+          </strong>
+          <span className="pill pill-pfizer" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+            {activities.length} step{activities.length === 1 ? "" : "s"}
+          </span>
+        </div>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--steel)" }}>
+          {expanded ? "Hide steps" : "Show steps"}
+          <Icon name="chevron" size={13} />
+        </span>
+      </button>
+
+      {expanded ? (
+        <ol className="copilot-timeline-list">
+          {activities.map((step) => {
+            const stateClass =
+              step.status === "error"
+                ? " is-error"
+                : step.status === "pending"
+                  ? " is-pending"
+                  : step.status === "running"
+                    ? " is-running"
+                    : " is-done";
+            return (
+              <li key={step.id} className={`copilot-step${stateClass}`}>
+                <span className="copilot-step-icon">
+                  <Icon
+                    name={step.status === "running" ? "loader" : activityGlyph(step.icon)}
+                    size={13}
+                    className={step.status === "running" ? "spin" : undefined}
+                  />
+                </span>
+                <div className="copilot-step-body">
+                  <div className="copilot-step-top">
+                    <span className="copilot-step-agent">{step.agent}</span>
+                    <span className="copilot-step-label">{step.label}</span>
+                  </div>
+                  {step.detail ? <div className="copilot-step-detail mono">{step.detail}</div> : null}
+                </div>
+              </li>
+            );
+          })}
+          {streaming ? (
+            <li className="copilot-step is-running">
+              <span className="copilot-step-icon">
+                <Icon name="loader" size={13} className="spin" />
+              </span>
+              <div className="copilot-step-body">
+                <div className="copilot-step-top">
+                  <span className="copilot-step-agent">{agentName}</span>
+                  <span className="copilot-step-label">Synthesizing grounded results…</span>
+                </div>
+              </div>
+            </li>
+          ) : null}
+        </ol>
+      ) : null}
+    </div>
+  );
+}
+
+function logLevelPill(level: string) {
+  const u = level.toUpperCase();
+  if (u === "ERROR" || u === "FATAL" || u === "CRITICAL") return "pill-coral";
+  if (u === "WARN" || u === "WARNING") return "pill-yellow";
+  return "pill-pfizer";
+}
+
+export function DqlResultCard({ data, title }: { data: DqlResultData; title: string }) {
+  const [copied, setCopied] = useState(false);
+
+  function copyDql() {
+    void navigator.clipboard?.writeText(data.dql || "");
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
+  }
+
+  function exportCsv() {
+    const cols = data.columns.length ? data.columns : Object.keys(data.records[0] ?? {});
+    if (!cols.length) return;
+    const lines = [
+      cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","),
+      ...data.records.map((r) => cols.map((c) => `"${String(r[c] ?? "").replace(/"/g, '""')}"`).join(",")),
+    ];
+    const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "dynatrace-dql-results.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  const cols = data.columns.length ? data.columns : Object.keys(data.records[0] ?? {});
+
+  return (
+    <div className="dql-card">
+      <div className="fmt-block-head">
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span className="fmt-lang-pill mono">DYNATRACE DQL</span>
+          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-deep)" }}>{title}</span>
+          <span className="pill pill-neutral" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+            {data.row_count} record{data.row_count === 1 ? "" : "s"}
+          </span>
+        </div>
+        <div style={{ display: "inline-flex", gap: 6 }}>
+          <button type="button" className="fmt-copy-btn" onClick={copyDql}>
+            <Icon name={copied ? "check" : "copy"} size={12} /> {copied ? "Copied DQL" : "Copy DQL"}
+          </button>
+          {data.records.length > 0 ? (
+            <button type="button" className="fmt-copy-btn" onClick={exportCsv}>
+              <Icon name="download" size={12} /> Export CSV
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <pre className="dql-query-pre">{data.dql}</pre>
+
+      {data.records.length > 0 && cols.length > 0 ? (
+        <div className="data-table-wrap" style={{ maxHeight: 320, overflowY: "auto" }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                {cols.map((c) => (
+                  <th key={c}>{c}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.records.slice(0, 50).map((row, idx) => (
+                <tr key={idx}>
+                  {cols.map((c) => {
+                    const val = String(row[c] ?? "—");
+                    if (c === "level" || c === "loglevel" || c === "status") {
+                      return (
+                        <td key={c}>
+                          <span className={`pill ${logLevelPill(val)}`} style={{ fontSize: 10.5 }}>
+                            {val}
+                          </span>
+                        </td>
+                      );
+                    }
+                    return (
+                      <td
+                        key={c}
+                        className={c === "timestamp" || c === "trace_id" || c === "entity_id" ? "mono" : undefined}
+                        style={{
+                          fontSize: c === "timestamp" || c === "trace_id" ? 11.5 : 12.5,
+                          maxWidth: c === "message" ? 420 : undefined,
+                          whiteSpace: c === "timestamp" || c === "trace_id" ? "nowrap" : "normal",
+                        }}
+                      >
+                        {val}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p style={{ padding: "12px 14px", fontSize: 12.5, color: "var(--steel)" }}>
+          Query executed cleanly with 0 matching log records.
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function SqlResultCard({ data, title }: { data: SqlResultData; title: string }) {
+  const [copied, setCopied] = useState(false);
+
+  function copySql() {
+    void navigator.clipboard?.writeText(data.sql || "");
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
+  }
+
+  function exportCsv() {
+    const cols = data.columns?.length ? data.columns : Object.keys(data.records?.[0] ?? {});
+    if (!cols.length || !data.records?.length) return;
+    const lines = [
+      cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","),
+      ...data.records.map((r) => cols.map((c) => `"${String(r[c] ?? "").replace(/"/g, '""')}"`).join(",")),
+    ];
+    const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "data-analyst-query-results.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  const cols = data.columns?.length ? data.columns : Object.keys(data.records?.[0] ?? {});
+  const warnings = data.warnings ?? [];
+
+  return (
+    <div className="dql-card">
+      <div className="fmt-block-head">
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span className="fmt-lang-pill mono">{data.dialect || "SQL"}</span>
+          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-deep)" }}>{title}</span>
+          {data.mode === "executed" ? (
+            <span className="pill pill-success" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+              {data.row_count} row{data.row_count === 1 ? "" : "s"}
+              {typeof data.execution_ms === "number" ? ` · ${data.execution_ms}ms` : ""}
+            </span>
+          ) : (
+            <span className={`pill ${warnings.length ? "pill-yellow" : "pill-success"}`} style={{ fontSize: 10.5, padding: "2px 8px" }}>
+              {warnings.length ? `${warnings.length} dialect note(s)` : "Dialect validated"}
+            </span>
+          )}
+        </div>
+        <div style={{ display: "inline-flex", gap: 6 }}>
+          <button type="button" className="fmt-copy-btn" onClick={copySql}>
+            <Icon name={copied ? "check" : "copy"} size={12} /> {copied ? "Copied SQL" : "Copy SQL"}
+          </button>
+          {data.records?.length > 0 ? (
+            <button type="button" className="fmt-copy-btn" onClick={exportCsv}>
+              <Icon name="download" size={12} /> Export CSV
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <pre className="dql-query-pre">{data.sql}</pre>
+
+      {warnings.length > 0 ? (
+        <div style={{ padding: "8px 14px", background: "var(--yellow-light)", borderBottom: "1px solid var(--hairline)", fontSize: 12, color: "var(--ink-deep)" }}>
+          <strong>Dialect &amp; tuning notes:</strong>{" "}
+          {warnings.join(" · ")}
+        </div>
+      ) : null}
+
+      {data.records?.length > 0 && cols.length > 0 ? (
+        <div className="data-table-wrap" style={{ maxHeight: 320, overflowY: "auto" }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                {cols.map((c) => (
+                  <th key={c}>{c}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.records.slice(0, 50).map((row, idx) => (
+                <tr key={idx}>
+                  {cols.map((c, ci) => (
+                    <td
+                      key={c}
+                      className={ci === 0 || c.endsWith("_id") || c.includes("timestamp") ? "mono" : undefined}
+                      style={{ fontSize: 12.5 }}
+                    >
+                      {row[c] === null || row[c] === undefined ? "NULL" : String(row[c])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function AuthenticatedImage({ url, alt }: { url: string; alt: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [err, setErr] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let created: string | null = null;
+    setErr(false);
+    fetchAuthenticatedBlobUrl(url)
+      .then((blobUrl) => {
+        created = blobUrl;
+        if (active) setSrc(blobUrl);
+      })
+      .catch(() => {
+        if (active) setErr(true);
+      });
+    return () => {
+      active = false;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [url]);
+
+  if (err) {
+    return <p style={{ padding: 20, fontSize: 13, color: "var(--steel)" }}>Could not load screenshot preview.</p>;
+  }
+  if (!src) {
+    return (
+      <div style={{ padding: 32, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, color: "var(--steel)" }}>
+        <Icon name="loader" size={16} className="spin" /> Loading live screenshot…
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={alt}
+      style={{ width: "100%", height: "auto", display: "block", borderRadius: "0 0 12px 12px" }}
+    />
+  );
+}
+
+export function UserAttachmentsStrip({ attachments }: { attachments?: ChatAttachment[] }) {
+  if (!attachments || attachments.length === 0) return null;
+  return (
+    <div className="chat-bubble-attachments">
+      {attachments.map((att) => {
+        const isImg = att.is_image || att.mime_type.startsWith("image/");
+        return isImg ? (
+          <div key={att.id} className="chat-bubble-img-card">
+            <AuthenticatedImage url={att.preview_url} alt={att.filename} />
+            <div className="chat-bubble-img-foot">
+              <span className="mono">{att.filename}</span>
+              <button
+                type="button"
+                className="fmt-copy-btn"
+                style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                onClick={() => void downloadAuthenticatedFile(att.download_url, att.filename)}
+              >
+                <Icon name="download" size={11} />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            key={att.id}
+            type="button"
+            className="composer-att-chip"
+            style={{ cursor: "pointer" }}
+            onClick={() => void downloadAuthenticatedFile(att.download_url, att.filename)}
+            title={`Download ${att.filename}`}
+          >
+            <Icon name="file" size={12} />
+            <span className="composer-att-name mono">{att.filename}</span>
+            <small style={{ color: "var(--steel)", fontSize: 10.5 }}>{formatBytes(att.size_bytes)}</small>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function BrowserFrameViewer({ frames }: { frames: BrowserFrameData[] }) {
+  const [selectedIdx, setSelectedIdx] = useState(frames.length - 1);
+  const safeIdx = Math.min(Math.max(0, selectedIdx), frames.length - 1);
+  const current = frames[safeIdx];
+
+  useEffect(() => {
+    setSelectedIdx(frames.length - 1);
+  }, [frames.length]);
+
+  if (!current) return null;
+
+  const hasErrors = current.console_errors.length > 0 || current.failed_requests.length > 0;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {frames.length > 1 ? (
+        <div className="pill-tabs">
+          {frames.map((f, idx) => (
+            <button
+              key={`${f.step}-${f.file.id}`}
+              type="button"
+              className="pill-tab"
+              style={{ height: 28, padding: "0 11px", fontSize: 12 }}
+              aria-pressed={safeIdx === idx}
+              onClick={() => setSelectedIdx(idx)}
+            >
+              Step {f.step}: {f.label.slice(0, 26)}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      <div
+        style={{
+          border: "1px solid var(--hairline-strong)",
+          borderRadius: "var(--r-lg)",
+          overflow: "hidden",
+          background: "var(--canvas)",
+          boxShadow: "var(--shadow-card)",
+        }}
+      >
+        {/* Browser Chrome Bar */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "8px 12px",
+            background: "var(--surface)",
+            borderBottom: "1px solid var(--hairline)",
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+            <span style={{ display: "inline-flex", gap: 5 }}>
+              <i style={{ width: 9, height: 9, borderRadius: 99, background: "#ff9999", display: "inline-block" }} />
+              <i style={{ width: 9, height: 9, borderRadius: 99, background: "#ffd02f", display: "inline-block" }} />
+              <i style={{ width: 9, height: 9, borderRadius: 99, background: "#00a86b", display: "inline-block" }} />
+            </span>
+            <span
+              className="mono"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                padding: "4px 10px",
+                borderRadius: "var(--r-full)",
+                background: "var(--canvas)",
+                border: "1px solid var(--hairline)",
+                fontSize: 11.5,
+                color: "var(--ink)",
+              }}
+            >
+              {current.url}
+            </span>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span className={`pill ${hasErrors ? "pill-coral" : "pill-success"}`} style={{ fontSize: 11 }}>
+              {hasErrors
+                ? `${current.console_errors.length + current.failed_requests.length} issue(s)`
+                : "Clean render"}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+              onClick={() => void downloadAuthenticatedFile(current.file.download_url, current.file.filename)}
+            >
+              <Icon name="download" size={12} /> PNG
+            </button>
+          </div>
+        </div>
+
+        <AuthenticatedImage url={current.file.preview_url} alt={current.label} />
+      </div>
+
+      {hasErrors ? (
+        <div className="pill pill-coral" style={{ borderRadius: "var(--r-md)", padding: "8px 12px", whiteSpace: "normal", display: "block" }}>
+          <strong>Detected page issues:</strong>{" "}
+          {[...current.console_errors, ...current.failed_requests].slice(0, 4).join(" · ")}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function SessionFileRow({ file }: { file: SessionFile }) {
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewText, setPreviewText] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const isImage = file.mime_type.startsWith("image/");
+
+  async function togglePreview() {
+    if (previewOpen) {
+      setPreviewOpen(false);
+      return;
+    }
+    setPreviewOpen(true);
+    if (!isImage && previewText === null) {
+      setLoading(true);
+      try {
+        const text = await fetchAuthenticatedText(file.preview_url);
+        setPreviewText(text);
+      } catch {
+        setPreviewText("Could not load file preview.");
+      } finally {
+        setLoading(false);
+      }
+    }
+  }
+
+  return (
+    <div className="board-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+          <span className="tile-icon" style={{ width: 36, height: 36 }}>
+            <Icon name={isImage ? "activity" : "file"} size={16} />
+          </span>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <strong className="mono" style={{ fontSize: 13.5, color: "var(--ink-deep)" }}>
+                {file.filename}
+              </strong>
+              <span className="pill pill-neutral" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+                {formatBytes(file.size_bytes)}
+              </span>
+              <span
+                className={`pill ${
+                  file.source === "browser" ? "pill-teal" : file.source === "script" ? "pill-yellow" : "pill-pfizer"
+                }`}
+                style={{ fontSize: 10.5, padding: "2px 8px" }}
+              >
+                {file.source}
+              </span>
+            </div>
+            {file.description ? (
+              <small style={{ color: "var(--steel)", display: "block", marginTop: 2 }}>{file.description}</small>
+            ) : null}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void togglePreview()}>
+            {previewOpen ? "Hide preview" : "Preview"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => void downloadAuthenticatedFile(file.download_url, file.filename)}
+          >
+            <Icon name="download" size={14} /> Download
+          </button>
+        </div>
+      </div>
+
+      {previewOpen ? (
+        <div className="tab-panel-enter" style={{ borderTop: "1px solid var(--hairline-soft)", paddingTop: 12 }}>
+          {isImage ? (
+            <div style={{ border: "1px solid var(--hairline)", borderRadius: "var(--r-md)", overflow: "hidden" }}>
+              <AuthenticatedImage url={file.preview_url} alt={file.filename} />
+            </div>
+          ) : loading ? (
+            <p style={{ fontSize: 13, color: "var(--steel)" }}>Loading preview…</p>
+          ) : file.filename.endsWith(".md") && previewText ? (
+            <Suspense fallback={<pre className="approval-payload">{previewText}</pre>}>
+              <MarkdownBody content={previewText} />
+            </Suspense>
+          ) : (
+            <pre className="approval-payload" style={{ maxHeight: 340 }}>
+              {previewText}
+            </pre>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function ApprovalBanner({
+  action,
+  disabled,
+  onDecide,
+}: {
+  action: PendingAction;
+  disabled: boolean;
+  onDecide: (actionId: number, decision: ApprovalDecision, comment: string) => void;
+}) {
+  const [comment, setComment] = useState("");
+  const isPending = action.status === "pending";
+  const statusClass =
+    action.status === "approved"
+      ? " is-approved"
+      : action.status === "rejected"
+        ? " is-rejected"
+        : "";
+  const isPython = action.tool === "run_python_script";
+  const isShell = action.tool === "run_shell_command";
+  const shellName = typeof action.arguments.shell === "string" ? action.arguments.shell : "bash";
+
+  const heading = isPending
+    ? isShell
+      ? `Approval required before running sandboxed ${shellName} command`
+      : isPython
+        ? "Approval required before running sandboxed Python script"
+        : "Approval required before ServiceNow write"
+    : `Action ${action.status}`;
+
+  const payloadText =
+    isShell && typeof action.arguments.command === "string"
+      ? action.arguments.command
+      : isPython && typeof action.arguments.code === "string"
+        ? action.arguments.code
+        : JSON.stringify(action.arguments, null, 2);
+
+  return (
+    <div className={`approval-card${statusClass}`}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "var(--ink-deep)" }}>
+          <Icon name={isShell || isPython ? "terminal" : "shield"} size={15} />
+          {heading}
+        </span>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          {action.agent ? (
+            <span className="pill pill-pfizer" style={{ fontSize: 10.5 }}>
+              {action.agent}
+            </span>
+          ) : null}
+          <span className="pill pill-neutral mono" style={{ fontSize: 11 }}>
+            {isShell ? `${action.tool} (${shellName})` : action.tool}
+          </span>
+        </div>
+      </div>
+
+      <div style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-deep)" }}>{action.summary}</div>
+
+      <pre className="approval-payload">{payloadText}</pre>
+
+      {isShell || isPython ? (
+        <div style={{ fontSize: 11.5, color: "var(--slate)", display: "flex", alignItems: "center", gap: 6 }}>
+          <Icon name="shield" size={13} />
+          Runs inside an isolated session sandbox folder. Destructive commands are always blocked.
+        </div>
+      ) : null}
+
+      {isPending ? (
+        <>
+          <input
+            className="input"
+            style={{ height: 36, fontSize: 13 }}
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            placeholder="Optional reviewer note for audit log…"
+            disabled={disabled}
+          />
+          <div className="approval-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={disabled}
+              onClick={() => onDecide(action.id, "allow_once", comment)}
+            >
+              <Icon name="check" size={14} /> Allow Once
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={disabled}
+              onClick={() => onDecide(action.id, "allow_session", comment)}
+              title="Auto-approve non-destructive calls to this tool for the rest of this conversation"
+            >
+              <Icon name="shield" size={14} /> Allow for Session
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={disabled}
+              onClick={() => onDecide(action.id, "reject", comment)}
+            >
+              <Icon name="close" size={14} /> Reject
+            </button>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function buildEvidenceRows(turn: ActiveTurnView): { headers: string[]; rows: string[][] } {
+  const sqlArtifact = turn.artifacts.find((a) => a.kind === "sql_result");
+  if (sqlArtifact && sqlArtifact.data) {
+    const s = sqlArtifact.data as SqlResultData;
+    const cols = s.columns?.length ? s.columns : Object.keys(s.records?.[0] ?? {});
+    if (cols.length && s.records?.length) {
+      return {
+        headers: cols,
+        rows: s.records.slice(0, 50).map((r) => cols.map((c) => (r[c] === null || r[c] === undefined ? "NULL" : String(r[c])))),
+      };
+    }
+  }
+  const dqlArtifact = turn.artifacts.find((a) => a.kind === "dql_result");
+  if (dqlArtifact && dqlArtifact.data) {
+    const d = dqlArtifact.data as DqlResultData;
+    const cols = d.columns?.length ? d.columns : Object.keys(d.records?.[0] ?? {});
+    if (cols.length && d.records?.length) {
+      return {
+        headers: cols,
+        rows: d.records.slice(0, 50).map((r) => cols.map((c) => String(r[c] ?? "—"))),
+      };
+    }
+  }
+  const incArtifact = turn.artifacts.find((a) => a.kind === "incidents");
+  if (incArtifact) {
+    const items = (incArtifact.data as Array<{ number: string; short_description: string; priority: string; state: string; assigned_to?: string }>) ?? [];
+    if (items.length) {
+      return {
+        headers: ["Incident", "Summary", "Priority", "State", "Assignee"],
+        rows: items.map((r) => [r.number, r.short_description, r.priority, r.state, r.assigned_to || "Unassigned"]),
+      };
+    }
+  }
+  const probArtifact = turn.artifacts.find((a) => a.kind === "problems");
+  if (probArtifact) {
+    const items = (probArtifact.data as Array<{ display_id: string; title: string; severity: string; status: string; root_cause?: string }>) ?? [];
+    if (items.length) {
+      return {
+        headers: ["Problem", "Title", "Severity", "Status", "Root Cause"],
+        rows: items.map((p) => [p.display_id, p.title, p.severity, p.status, p.root_cause || "—"]),
+      };
+    }
+  }
+  const recArtifact = turn.artifacts.find((a) => a.kind === "record");
+  if (recArtifact) {
+    const rec = recArtifact.data as Record<string, unknown>;
+    const entries: string[][] = [];
+    for (const [k, v] of Object.entries(rec)) {
+      if (v && typeof v !== "object") entries.push([k.replace(/_/g, " "), String(v)]);
+    }
+    if (entries.length) {
+      return { headers: ["Field", "Value"], rows: entries.slice(0, 10) };
+    }
+  }
+  return {
+    headers: ["Signal", "Finding"],
+    rows: [
+      ["Active Agent", turn.agent || "Prime"],
+      ["Skill Tier", turn.skill],
+      ["Copilot Mode", turn.mode],
+      ["Tools Called", turn.toolTrace.length ? turn.toolTrace.map((t) => `${t.source}:${t.tool}`).join(", ") : "None (direct guidance)"],
+      ["Generated Files", `${turn.files.length}`],
+    ],
+  };
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function buildStandaloneHtmlReport(turn: ActiveTurnView, tableData: { headers: string[]; rows: string[][] }): string {
+  const title = escapeHtml(turn.prompt);
+  const metaLine = escapeHtml(`${turn.agent || "Prime"} · ${turn.mode} · ${turn.skill}`);
+  const bodyPre = escapeHtml(turn.content || "");
+  const tableHtml = tableData.rows.length
+    ? `<h2>Structured Evidence</h2><table><thead><tr>${tableData.headers
+        .map((h) => `<th>${escapeHtml(h)}</th>`)
+        .join("")}</tr></thead><tbody>${tableData.rows
+        .map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`)
+        .join("")}</tbody></table>`
+    : "";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${title} — Pfizer Optimus Report</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #050038; background: #f6f8fc; margin: 0; padding: 32px; }
+  .sheet { max-width: 920px; margin: 0 auto; background: #fff; border: 1px solid #d9e0f2; border-radius: 16px; padding: 28px 32px; box-shadow: 0 12px 30px rgba(5,0,56,0.08); }
+  .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #0000c9; }
+  h1 { font-size: 22px; margin: 6px 0 16px; color: #050038; }
+  h2 { font-size: 15px; margin: 22px 0 10px; color: #050038; }
+  pre { background: #f8faff; border: 1px solid #e1e6f4; border-radius: 10px; padding: 14px 16px; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.55; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  th, td { border: 1px solid #dce3f3; padding: 8px 10px; text-align: left; }
+  th { background: #f2f5fd; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #4a5272; }
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="eyebrow">PFIZER DIGITAL · OPTIMUS · ${metaLine}</div>
+    <h1>${title}</h1>
+    <pre>${bodyPre}</pre>
+    ${tableHtml}
+  </div>
+</body>
+</html>`;
+}
+
+export function ResultView({
+  turn,
+  fallbackMetric,
+  unconfiguredNotice,
+  onConfigureNotice,
+  pinned,
+  onTogglePin,
+  onStartOver,
+  onDecideAction,
+}: {
+  turn: ActiveTurnView;
+  fallbackMetric?: MetricSeries | null;
+  unconfiguredNotice?: string;
+  onConfigureNotice?: () => void;
+  pinned: boolean;
+  onTogglePin?: () => void;
+  onStartOver: () => void;
+  onDecideAction: (actionId: number, decision: ApprovalDecision, comment: string) => void;
+}) {
+  const [tab, setTab] = useState<ResultTab>("Overview");
+  const [copiedAll, setCopiedAll] = useState(false);
+
+  const metricArtifact = turn.artifacts.find((a) => a.kind === "metrics")?.data as MetricSeries | undefined;
+  const chartSeries = metricArtifact ?? fallbackMetric ?? null;
+  const dqlArtifacts = turn.artifacts.filter((a) => a.kind === "dql_result");
+  const sqlArtifacts = turn.artifacts.filter((a) => a.kind === "sql_result");
+  const browserFrames = turn.artifacts
+    .filter((a) => a.kind === "browser_frame")
+    .map((a) => a.data as BrowserFrameData);
+
+  // Merge session files from API with any live-streamed file / screenshot artifacts
+  const fileMap = new Map<number, SessionFile>();
+  for (const f of turn.files) fileMap.set(f.id, f);
+  for (const art of turn.artifacts) {
+    if (art.kind === "file" && art.data) {
+      const sf = art.data as SessionFile;
+      if (sf.id) fileMap.set(sf.id, sf);
+    } else if (art.kind === "browser_frame" && art.data) {
+      const bf = art.data as BrowserFrameData;
+      if (bf.file?.id) fileMap.set(bf.file.id, bf.file);
+    }
+  }
+  const allFiles = Array.from(fileMap.values());
+  const tableData = buildEvidenceRows(turn);
+  const agentLabel = turn.agent || "Prime";
+
+  function copyFullOutput() {
+    if (!turn.content) return;
+    void navigator.clipboard?.writeText(turn.content);
+    setCopiedAll(true);
+    window.setTimeout(() => setCopiedAll(false), 1600);
+  }
+
+  function exportHtmlReport() {
+    const html = buildStandaloneHtmlReport(turn, tableData);
+    const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "optimus-report.html";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportSummaryMarkdown() {
+    const md = [
+      `# ${turn.prompt}`,
+      "",
+      `> ${agentLabel} · ${turn.mode} output · ${turn.skill}`,
+      "",
+      turn.content || "_Response in progress._",
+      "",
+    ].join("\n");
+    const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = turn.file || (turn.mode === "Plan" ? "plan.md" : "operations-summary.md");
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return (
+    <div className="tab-panel-enter" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Top action bar: Start over + Skill + Pin */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={onStartOver}>
+          <Icon name="back" size={15} /> Start over
+        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span className="pill pill-pfizer">{turn.skill}</span>
+          {onTogglePin ? (
+            <button
+              type="button"
+              className={`btn-icon${pinned ? " is-active" : ""}`}
+              onClick={onTogglePin}
+              aria-pressed={pinned}
+              aria-label={pinned ? "Unpin conversation" : "Pin conversation"}
+              title={pinned ? "Unpin" : "Pin to Pinned tab"}
+            >
+              <Icon name="pin" size={15} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Banner when Team or App is not configured */}
+      {unconfiguredNotice && onConfigureNotice ? (
+        <div className="result-banner">
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span className="tile-icon" style={{ width: 34, height: 34 }}>
+              <Icon name="sliders" size={16} />
+            </span>
+            <div>
+              <strong style={{ display: "block", fontSize: 13.5, color: "var(--ink-deep)" }}>
+                {unconfiguredNotice}
+              </strong>
+              <small style={{ fontSize: 12, color: "var(--slate)" }}>
+                Answering with Global Public Skill. Configure a team &amp; app to unlock App Skill priority.
+              </small>
+            </div>
+          </div>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onConfigureNotice}>
+            Configure <Icon name="arrow" size={14} />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Result Heading (no duplicate mascot; uses crisp agent badge icon) */}
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+        <span className="tile-icon" style={{ width: 42, height: 42, borderRadius: "var(--r-lg)" }}>
+          <Icon
+            name={
+              turn.agentSlug === "data-analyst"
+                ? "database"
+                : turn.agentSlug === "analyzer"
+                  ? "activity"
+                  : turn.agentSlug === "itsm"
+                    ? "ticket"
+                    : turn.agentSlug === "browser"
+                      ? "globe"
+                      : "star"
+            }
+            size={18}
+          />
+        </span>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="eyebrow">
+            <span className="eyebrow-dot" />
+            {turn.agentSlug === "prime" || !turn.agentSlug ? "★ " : ""}
+            {agentLabel.toUpperCase()} · {turn.mode.toUpperCase()} OUTPUT
+          </div>
+          <h1 style={{ fontSize: 22, fontWeight: 700, marginTop: 2, lineHeight: 1.25, overflowWrap: "anywhere" }}>
+            {turn.prompt}
+          </h1>
+          {turn.toolTrace.length > 0 ? (
+            <div className="tool-trace-list" style={{ marginTop: 8 }}>
+              {turn.toolTrace.map((t) => (
+                <span
+                  key={t.id}
+                  className={`tool-chip ${t.status === "running" ? "is-running" : t.status === "error" ? "is-error" : "is-ok"}`}
+                >
+                  <Icon
+                    name={t.status === "running" ? "loader" : t.status === "error" ? "alert" : "check"}
+                    size={11}
+                    className={t.status === "running" ? "spin" : undefined}
+                  />
+                  {t.agent ? `${t.agent} · ` : `${t.source} · `}
+                  {t.tool}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Active Session Permissions Strip */}
+      {turn.sessionPermissions.length > 0 ? (
+        <div className="session-perm-strip">
+          <Icon name="shield" size={13} />
+          <span>Session auto-allow active:</span>
+          {turn.sessionPermissions.map((perm) => (
+            <span key={perm} className="pill pill-success mono" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+              {perm}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Copilot SDK-Style Step-by-Step Thinking & Tool Activity Timeline */}
+      <CopilotActivityTimeline
+        activities={turn.activities}
+        streaming={turn.streaming}
+        agentName={agentLabel}
+      />
+
+      {/* Human-in-the-loop Approval Cards */}
+      {turn.actions.map((act) => (
+        <ApprovalBanner
+          key={act.id}
+          action={act}
+          disabled={turn.streaming}
+          onDecide={onDecideAction}
+        />
+      ))}
+
+      {turn.error ? (
+        <div className="pill pill-coral" style={{ borderRadius: "var(--r-md)", padding: "10px 14px", whiteSpace: "normal" }}>
+          <Icon name="alert" size={15} /> {turn.error}
+        </div>
+      ) : null}
+
+      {/* Final Output Card with Overview | Table | Chart | Diagram | Browser | Files + Copy/Export HTML */}
+      <section className="board-card" aria-label="Final response output">
+        <div className="board-toolbar">
+          <div className="pill-tabs">
+            {RESULT_TABS.map((t) => (
+              <button
+                key={t}
+                type="button"
+                className="pill-tab"
+                style={{ height: 30, padding: "0 12px", fontSize: 12.5 }}
+                aria-pressed={tab === t}
+                onClick={() => setTab(t)}
+              >
+                {t}
+                {t === "Browser" && browserFrames.length > 0 ? (
+                  <span className="tab-count">{browserFrames.length}</span>
+                ) : null}
+                {t === "Files" ? (
+                  <span className="tab-count">{Math.max(allFiles.length, 1)}</span>
+                ) : null}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {turn.streaming ? (
+              <span className="pill pill-pfizer" style={{ fontSize: 11.5 }}>
+                <Icon name="loader" size={12} className="spin" /> Building output…
+              </span>
+            ) : turn.content ? (
+              <>
+                <button type="button" className="fmt-copy-btn" onClick={copyFullOutput}>
+                  <Icon name={copiedAll ? "check" : "copy"} size={12} /> {copiedAll ? "Copied" : "Copy output"}
+                </button>
+                <button type="button" className="fmt-copy-btn" onClick={exportHtmlReport}>
+                  <Icon name="layout" size={12} /> Export HTML
+                </button>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        <div key={tab} className="tab-panel-enter" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 16 }}>
+          {tab === "Overview" ? (
+            <>
+              {turn.content ? (
+                <Suspense fallback={<p>{turn.content}</p>}>
+                  <MarkdownBody content={turn.content} />
+                </Suspense>
+              ) : turn.streaming ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 10, color: "var(--slate)", padding: "12px 0" }}>
+                  <Icon name="loader" size={16} className="spin" />
+                  {agentLabel} is orchestrating specialist agents, tools, and formatting…
+                </div>
+              ) : turn.actions.some((a) => a.status === "pending") ? (
+                <p style={{ color: "var(--slate)" }}>
+                  Waiting for your approval above before executing and completing the summary.
+                </p>
+              ) : null}
+
+              {sqlArtifacts.map((art, idx) => (
+                <SqlResultCard
+                  key={`sql-${idx}`}
+                  data={art.data as SqlResultData}
+                  title={art.title || "SQL Query Result"}
+                />
+              ))}
+              {dqlArtifacts.map((art, idx) => (
+                <DqlResultCard
+                  key={`dql-${idx}`}
+                  data={art.data as DqlResultData}
+                  title={art.title || "Dynatrace Grail Log Query"}
+                />
+              ))}
+              {browserFrames.length > 0 ? <BrowserFrameViewer frames={browserFrames} /> : null}
+              {metricArtifact ? <TelemetryChart series={metricArtifact} /> : null}
+
+              {/* Inline quick-download bar when agent generated downloadable files */}
+              {allFiles.filter((f) => !f.mime_type.startsWith("image/")).length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <strong style={{ fontSize: 13, color: "var(--ink-deep)" }}>Generated Files</strong>
+                  {allFiles
+                    .filter((f) => !f.mime_type.startsWith("image/"))
+                    .map((sf) => (
+                      <SessionFileRow key={sf.id} file={sf} />
+                    ))}
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {tab === "Table" ? (
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    {tableData.headers.map((h) => (
+                      <th key={h}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {tableData.rows.map((row, idx) => (
+                    <tr key={idx}>
+                      {row.map((cell, ci) => (
+                        <td key={ci} className={ci === 0 ? "mono" : undefined} style={ci === 0 ? { fontWeight: 600 } : undefined}>
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+
+          {tab === "Chart" ? (
+            chartSeries ? (
+              <TelemetryChart series={chartSeries} />
+            ) : (
+              <p style={{ color: "var(--steel)", fontSize: 13.5 }}>
+                No Dynatrace telemetry chart available for this context. Link a Dynatrace entity in App Configuration to see live charts.
+              </p>
+            )
+          ) : null}
+
+          {tab === "Diagram" ? (
+            <div className="result-diagram-flow" aria-label="Execution flow diagram">
+              {(turn.diagram.length ? turn.diagram : [turn.skill, `${turn.mode} Mode`, turn.file]).map((step, i) => (
+                <div key={`${i}-${step}`} className="result-diagram-step">
+                  {i > 0 ? <Icon name="arrow" size={16} /> : null}
+                  <span className="result-diagram-box">{step}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {tab === "Browser" ? (
+            browserFrames.length > 0 ? (
+              <BrowserFrameViewer frames={browserFrames} />
+            ) : (
+              <p style={{ color: "var(--steel)", fontSize: 13.5 }}>
+                No browser screenshots captured in this turn yet. Switch to <strong>Agent</strong> mode and ask Prime to open a URL (e.g.{" "}
+                <span className="mono">Open http://localhost:8443 in the browser and verify the UI</span>).
+              </p>
+            )
+          ) : null}
+
+          {tab === "Files" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {allFiles.map((sf) => (
+                <SessionFileRow key={sf.id} file={sf} />
+              ))}
+              {!allFiles.some((f) => f.filename === (turn.file || (turn.mode === "Plan" ? "plan.md" : "operations-summary.md"))) ? (
+                <div className="file-download-row">
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <span className="tile-icon">
+                      <Icon name="file" size={18} />
+                    </span>
+                    <div>
+                      <strong className="mono" style={{ display: "block", fontSize: 13.5, color: "var(--ink-deep)" }}>
+                        {turn.file || (turn.mode === "Plan" ? "plan.md" : "operations-summary.md")}
+                      </strong>
+                      <small style={{ color: "var(--steel)" }}>
+                        Full response export (Markdown)
+                      </small>
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={exportSummaryMarkdown}>
+                    <Icon name="download" size={14} /> Export
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </section>
+    </div>
+  );
+}

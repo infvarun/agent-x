@@ -1,0 +1,512 @@
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
+from sqlmodel import Session, col, select
+
+from ..auth import get_current_user
+from ..db import engine, get_session
+from ..harness.file_store import get_session_file_path, list_session_files, save_bytes_file
+from ..harness.runtime import stream_action_decision, stream_user_turn
+from ..models import AuditLog, Conversation, Message, PendingAction, SessionFile, TeamApplication, TeamMember, User, iso_utc
+
+router = APIRouter(prefix="/api", tags=["chat"])
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+
+class CreateConversationRequest(BaseModel):
+    team_id: int | None = None
+    team_app_id: int | None = None
+    title: str = "New conversation"
+
+
+class UpdateConversationRequest(BaseModel):
+    title: str | None = None
+    pinned: bool | None = None
+
+
+class SendMessageRequest(BaseModel):
+    prompt: str = ""
+    mode: str = "Agent"  # Ask | Plan | Agent
+    model: str | None = None
+    agent_slug: str = "prime"
+    incident_number: str | None = None
+    environment: str = "Production"
+    attachment_ids: list[int] = []
+
+
+class DecideActionRequest(BaseModel):
+    approved: bool = True
+    decision: str | None = None  # "allow_once" | "allow_session" | "reject"
+    comment: str = ""
+    model: str | None = None
+    mode: str = "Agent"
+    agent_slug: str = "prime"
+
+
+def _clean_preview(raw: str, limit: int = 160) -> str:
+    text = " ".join((raw or "").replace("#", " ").replace("*", " ").replace("`", "").split())
+    return (text[:limit] + "...") if len(text) > limit else text
+
+
+def _conv_summary(
+    c: Conversation,
+    pending_count: int = 0,
+    preview: str = "",
+    message_count: int = 0,
+) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "team_id": c.team_id,
+        "team_app_id": c.team_app_id,
+        "title": c.title,
+        "pinned": c.pinned,
+        "session_permissions": list(c.session_permissions or []),
+        "pending_actions": pending_count,
+        "preview": preview,
+        "message_count": message_count,
+        "created_at": iso_utc(c.created_at),
+        "updated_at": iso_utc(c.updated_at),
+    }
+
+
+def _action_view(a: PendingAction) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "conversation_id": a.conversation_id,
+        "message_id": a.message_id,
+        "tool": a.tool,
+        "arguments": a.arguments,
+        "summary": a.summary,
+        "status": a.status,
+        "result": a.result,
+        "created_at": iso_utc(a.created_at),
+        "decided_at": iso_utc(a.decided_at),
+    }
+
+
+def _message_view(m: Message) -> dict[str, Any]:
+    return {
+        "id": m.id,
+        "role": m.role,
+        "content": m.content,
+        "tool_calls": m.tool_calls,
+        "tool_call_id": m.tool_call_id,
+        "name": m.name,
+        "meta": m.meta,
+        "created_at": iso_utc(m.created_at),
+    }
+
+
+@router.get("/conversations")
+def list_conversations(
+    team_id: int | None = Query(default=None),
+    team_app_id: int | None = Query(default=None),
+    home_only: bool = Query(default=False),
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    stmt = select(Conversation).where(Conversation.user_id == user.id)
+    if home_only:
+        stmt = stmt.where(col(Conversation.team_app_id).is_(None))
+    elif team_app_id is not None:
+        stmt = stmt.where(Conversation.team_app_id == team_app_id)
+    elif team_id is not None:
+        stmt = stmt.where(Conversation.team_id == team_id)
+    convs = session.exec(stmt.order_by(col(Conversation.updated_at).desc()).limit(50)).all()
+    if not convs:
+        return []
+    conv_ids = [c.id for c in convs]
+    pending = session.exec(
+        select(PendingAction).where(
+            col(PendingAction.conversation_id).in_(conv_ids),
+            PendingAction.status == "pending",
+        )
+    ).all()
+    counts: dict[int, int] = {}
+    for a in pending:
+        counts[a.conversation_id] = counts.get(a.conversation_id, 0) + 1
+
+    # Gather latest readable message preview and turn counts for History Preview Cards
+    msgs = session.exec(
+        select(Message)
+        .where(col(Message.conversation_id).in_(conv_ids))
+        .order_by(col(Message.id))
+    ).all()
+    msg_counts: dict[int, int] = {}
+    last_assistant: dict[int, str] = {}
+    last_user: dict[int, str] = {}
+    for m in msgs:
+        if m.role in ("user", "assistant") and (m.content or "").strip():
+            msg_counts[m.conversation_id] = msg_counts.get(m.conversation_id, 0) + 1
+            if m.role == "assistant":
+                last_assistant[m.conversation_id] = m.content
+            elif m.role == "user":
+                last_user[m.conversation_id] = m.content
+
+    return [
+        _conv_summary(
+            c,
+            counts.get(c.id, 0),
+            preview=_clean_preview(last_assistant.get(c.id) or last_user.get(c.id) or ""),
+            message_count=msg_counts.get(c.id, 0),
+        )
+        for c in convs
+    ]
+
+
+@router.post("/conversations", status_code=status.HTTP_201_CREATED)
+def create_conversation(
+    body: CreateConversationRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conv = Conversation(
+        user_id=user.id,
+        team_id=body.team_id,
+        team_app_id=body.team_app_id,
+        title=body.title.strip() or "New conversation",
+    )
+    session.add(conv)
+    session.commit()
+    session.refresh(conv)
+    return _conv_summary(conv)
+
+
+@router.get("/conversations/{conversation_id}")
+def get_conversation(
+    conversation_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    msgs = session.exec(
+        select(Message).where(Message.conversation_id == conv.id).order_by(col(Message.id))
+    ).all()
+    actions = session.exec(
+        select(PendingAction).where(PendingAction.conversation_id == conv.id).order_by(col(PendingAction.id))
+    ).all()
+    return {
+        "conversation": _conv_summary(conv, sum(1 for a in actions if a.status == "pending")),
+        "messages": [_message_view(m) for m in msgs],
+        "actions": [_action_view(a) for a in actions],
+        "files": list_session_files(session, conv.id),
+    }
+
+
+@router.post("/conversations/{conversation_id}/attachments", status_code=status.HTTP_201_CREATED)
+async def upload_chat_attachments(
+    conversation_id: int,
+    files: list[UploadFile] = File(...),
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[dict[str, Any]]:
+    """Upload screenshots or files pasted/dropped into the Chat Input Box into the conversation sandbox."""
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    saved_items: list[dict[str, Any]] = []
+    for up in files:
+        if not up or not up.filename:
+            continue
+        raw = await up.read()
+        if len(raw) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"Attachment '{up.filename}' exceeds 20 MB limit")
+        info = save_bytes_file(
+            session,
+            conv.id,
+            up.filename,
+            raw,
+            description="User chat attachment",
+            source="upload",
+        )
+        info["is_image"] = str(info.get("mime_type") or "").startswith("image/")
+        saved_items.append(info)
+    if not saved_items:
+        raise HTTPException(status_code=400, detail="No valid attachments uploaded")
+    return saved_items
+
+
+@router.get("/conversations/{conversation_id}/files")
+def get_conversation_files(
+    conversation_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return list_session_files(session, conv.id)
+
+
+@router.get("/conversations/{conversation_id}/files/{file_id}/download")
+def download_session_file(
+    conversation_id: int,
+    file_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> FileResponse:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    found = get_session_file_path(session, conv.id, file_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="File not found")
+    row, path = found
+    return FileResponse(path, media_type=row.mime_type, filename=row.filename)
+
+
+@router.get("/conversations/{conversation_id}/files/{file_id}/content")
+def preview_session_file(
+    conversation_id: int,
+    file_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> FileResponse:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    found = get_session_file_path(session, conv.id, file_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="File not found")
+    row, path = found
+    return FileResponse(path, media_type=row.mime_type)
+
+
+@router.patch("/conversations/{conversation_id}")
+def update_conversation(
+    conversation_id: int,
+    body: UpdateConversationRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if body.title is not None:
+        conv.title = body.title.strip() or conv.title
+    if body.pinned is not None:
+        conv.pinned = body.pinned
+    session.add(conv)
+    session.commit()
+    session.refresh(conv)
+    return _conv_summary(conv)
+
+
+@router.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_conversation(
+    conversation_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> None:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    for row in session.exec(select(SessionFile).where(SessionFile.conversation_id == conv.id)).all():
+        session.delete(row)
+    for row in session.exec(select(PendingAction).where(PendingAction.conversation_id == conv.id)).all():
+        session.delete(row)
+    for row in session.exec(select(Message).where(Message.conversation_id == conv.id)).all():
+        session.delete(row)
+    session.delete(conv)
+    session.commit()
+
+
+@router.post("/conversations/{conversation_id}/messages")
+async def send_message(
+    conversation_id: int,
+    body: SendMessageRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> StreamingResponse:
+    conv = session.get(Conversation, conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    prompt_text = body.prompt.strip()
+    attachment_ids = [int(i) for i in (body.attachment_ids or []) if int(i) > 0]
+    if not prompt_text and not attachment_ids:
+        raise HTTPException(status_code=400, detail="Prompt or attachment is required")
+    if not prompt_text and attachment_ids:
+        prompt_text = "Analyze the attached screenshot(s) and file(s)."
+    mode = body.mode if body.mode in ("Ask", "Plan", "Agent") else "Agent"
+    user_id = user.id
+
+    async def event_stream():
+        with Session(engine) as s:
+            live_conv = s.get(Conversation, conversation_id)
+            live_user = s.get(User, user_id)
+            if not live_conv or not live_user:
+                return
+            async for chunk in stream_user_turn(
+                s,
+                live_conv,
+                live_user,
+                prompt=prompt_text,
+                model_ref=body.model,
+                mode=mode,
+                agent_slug=body.agent_slug or "prime",
+                incident_number=body.incident_number,
+                environment=body.environment,
+                attachment_ids=attachment_ids,
+            ):
+                yield chunk
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.get("/actions")
+def list_actions(
+    status_filter: str = Query(default="pending", alias="status"),
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    stmt = (
+        select(PendingAction)
+        .join(Conversation, Conversation.id == PendingAction.conversation_id)
+        .where(Conversation.user_id == user.id)
+    )
+    if status_filter and status_filter != "all":
+        stmt = stmt.where(PendingAction.status == status_filter)
+    rows = session.exec(stmt.order_by(col(PendingAction.created_at).desc()).limit(50)).all()
+    return [_action_view(a) for a in rows]
+
+
+@router.post("/actions/{action_id}/decide")
+async def decide_action(
+    action_id: int,
+    body: DecideActionRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> StreamingResponse:
+    action = session.get(PendingAction, action_id)
+    if not action:
+        raise HTTPException(status_code=404, detail="Action not found")
+    conv = session.get(Conversation, action.conversation_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to decide this action")
+    if action.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Action already {action.status}")
+    user_id = user.id
+
+    decision = body.decision
+    if decision not in ("allow_once", "allow_session", "reject"):
+        decision = "allow_once" if body.approved else "reject"
+
+    async def event_stream():
+        with Session(engine) as s:
+            live_action = s.get(PendingAction, action_id)
+            live_user = s.get(User, user_id)
+            if not live_action or not live_user:
+                return
+            async for chunk in stream_action_decision(
+                s,
+                live_action,
+                live_user,
+                approved=decision != "reject",
+                decision=decision,
+                comment=body.comment,
+                model_ref=body.model,
+                mode=body.mode,
+                agent_slug=body.agent_slug or "prime",
+            ):
+                yield chunk
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.get("/usage")
+def get_usage(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict:
+    conv_ids = [
+        c.id
+        for c in session.exec(select(Conversation).where(Conversation.user_id == user.id)).all()
+    ]
+    responses = (
+        len(
+            session.exec(
+                select(Message.id).where(
+                    col(Message.conversation_id).in_(conv_ids),
+                    Message.role == "assistant",
+                    Message.content != "",
+                )
+            ).all()
+        )
+        if conv_ids
+        else 0
+    )
+    tool_calls = (
+        len(
+            session.exec(
+                select(Message.id).where(
+                    col(Message.conversation_id).in_(conv_ids),
+                    Message.role == "tool",
+                )
+            ).all()
+        )
+        if conv_ids
+        else 0
+    )
+    approved = (
+        len(
+            session.exec(
+                select(PendingAction.id).where(
+                    col(PendingAction.conversation_id).in_(conv_ids),
+                    PendingAction.status == "approved",
+                )
+            ).all()
+        )
+        if conv_ids
+        else 0
+    )
+    my_team_ids = [
+        m.team_id for m in session.exec(select(TeamMember).where(TeamMember.user_id == user.id)).all()
+    ]
+    configured_apps = (
+        len(
+            session.exec(
+                select(TeamApplication.id).where(col(TeamApplication.team_id).in_(my_team_ids))
+            ).all()
+        )
+        if my_team_ids
+        else 0
+    )
+    return {
+        "conversations": len(conv_ids),
+        "responses": responses,
+        "tool_calls": tool_calls,
+        "approved_writes": approved,
+        "teams": len(my_team_ids),
+        "configured_apps": configured_apps,
+    }
+
+
+@router.get("/audit")
+def list_audit(
+    limit: int = Query(default=40, le=200),
+    _: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    rows = session.exec(select(AuditLog).order_by(col(AuditLog.created_at).desc()).limit(limit)).all()
+    users = {u.id: u.name for u in session.exec(select(User)).all()}
+    return [
+        {
+            "id": r.id,
+            "user": users.get(r.user_id, "System"),
+            "action": r.action,
+            "target": r.target,
+            "detail": r.detail,
+            "created_at": iso_utc(r.created_at),
+        }
+        for r in rows
+    ]

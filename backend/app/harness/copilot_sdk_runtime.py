@@ -1,0 +1,1329 @@
+"""Official GitHub Copilot SDK (`github-copilot-sdk`) Agent Harness with BYOK.
+
+Implements the official Microsoft / GitHub Copilot SDK Python runtime
+(`CopilotClient` + `CopilotSession`) configured with Bring-Your-Own-Key (BYOK)
+per https://github.com/microsoft/copilot-sdk/blob/main/docs/auth/byok.md:
+
+- Isolated multi-tenant `mode="empty"` server runtime (`base_directory=copilot_runtime/`)
+- PostgreSQL-backed BYOK `ProviderConfig` (Ollama, OpenAI-compatible + custom headers
+  like Pfizer Mule `client_id`/`client_secret`, Azure OpenAI, Anthropic, `wire_api`)
+- All Optimus domain tools (ServiceNow, Dynatrace DQL/Logs, Multi-Dialect SQL,
+  Configuration, Browser, Sandboxed Files/Python/Shell, Skill Packages) wrapped
+  as native SDK `Tool` objects
+- Native `skill_directories` pointing to Skill Studio (`SKILL.md`) packages
+- Native `custom_agents` populated from the PostgreSQL Agents Studio
+- Native `on_permission_request` gate with hard destructive-command blocking and
+  `is_terminal=True` pause/resume bridged to Optimus UI Allow Once / Allow for Session / Reject
+- Native multimodal `BlobAttachment` support for pasted screenshots on Vision models
+- Live `SessionEvent` streaming (intent, reasoning, skill.invoked, subagent.*,
+  tool execution, token deltas) bridged directly to Optimus SSE events
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import re
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import copilot
+from copilot import (
+    ClientInfo,
+    CopilotClient,
+    ModelCapabilitiesOverride,
+    ModelSupportsOverride,
+    SessionEvent,
+    SessionEventType,
+    Tool,
+    ToolInvocation,
+    ToolResult,
+)
+from copilot.generated.rpc import (
+    PermissionDecisionApproveOnce,
+    PermissionDecisionReject,
+)
+from copilot.generated.session_events import (
+    PermissionRequest,
+    PermissionRequestCustomTool,
+    PermissionRequestRead,
+    PermissionRequestShell,
+)
+from pypdf import PdfReader
+from sqlmodel import Session
+
+from ..auth import record_audit
+from ..config import BACKEND_DIR, get_settings
+from ..models import AgentDefinition, Conversation, Message, PendingAction, utcnow
+from .agents import clean_enterprise_markdown, get_agent_by_slug
+from .features import is_feature_enabled
+from .file_store import conv_dir as conversation_dir, extract_xlsx_summary, get_session_file_path, list_session_files, save_text_file
+from .providers import ProviderError, get_provider_registry
+from .safety import check_destructive_command
+from .skill_store import SKILLS_ROOT
+from .tools import (
+    TOOL_BY_NAME,
+    ToolContext,
+    custom_tools_for_app,
+    describe_action,
+    execute_tool,
+    schemas_for_mode,
+)
+
+logger = logging.getLogger(__name__)
+
+COPILOT_RUNTIME_DIR = BACKEND_DIR / "copilot_runtime"
+
+_client_lock: asyncio.Lock | None = None
+_client: CopilotClient | None = None
+_cli_status_cache: dict[str, Any] = {}
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL | re.IGNORECASE)
+
+
+def _get_lock() -> asyncio.Lock:
+    global _client_lock
+    if _client_lock is None:
+        _client_lock = asyncio.Lock()
+    return _client_lock
+
+
+async def ensure_copilot_client() -> CopilotClient:
+    """Lazily start and return the singleton isolated `CopilotClient`."""
+    global _client, _cli_status_cache
+    async with _get_lock():
+        if _client is not None:
+            return _client
+        COPILOT_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        settings = get_settings()
+        client = CopilotClient(
+            mode="empty",
+            base_directory=str(COPILOT_RUNTIME_DIR),
+            log_level=settings.copilot_cli_log_level,  # type: ignore[arg-type]
+            client_info=ClientInfo(name="optimus-pfizer-ops", version="0.2.0"),
+        )
+        await client.start()
+        status = await client.get_status()
+        _cli_status_cache = {
+            "cli_version": getattr(status, "version", "unknown"),
+            "protocol_version": getattr(status, "protocol_version", None),
+        }
+        _client = client
+        logger.info(
+            "Started official github-copilot-sdk %s (CLI %s, protocol v%s, mode=empty, BYOK)",
+            copilot.__version__,
+            _cli_status_cache.get("cli_version"),
+            _cli_status_cache.get("protocol_version"),
+        )
+        return _client
+
+
+async def stop_copilot_client() -> None:
+    """Gracefully stop the singleton `CopilotClient` during FastAPI shutdown."""
+    global _client
+    async with _get_lock():
+        if _client is not None:
+            try:
+                await _client.stop()
+            except Exception as exc:  # pragma: no cover - defensive shutdown
+                logger.warning("Error stopping CopilotClient: %s", exc)
+            finally:
+                _client = None
+
+
+async def get_copilot_sdk_status(ensure_started: bool = False) -> dict[str, Any]:
+    """Return runtime health & version telemetry for the official Copilot SDK harness."""
+    settings = get_settings()
+    base: dict[str, Any] = {
+        "engine": settings.harness_engine,
+        "package": "github-copilot-sdk",
+        "sdk_version": copilot.__version__,
+        "cli_version": _cli_status_cache.get("cli_version"),
+        "protocol_version": _cli_status_cache.get("protocol_version"),
+        "mode": "empty",
+        "byok": True,
+        "connected": _client is not None,
+        "docs": "https://github.com/microsoft/copilot-sdk/blob/main/docs/auth/byok.md",
+    }
+    if ensure_started and settings.harness_engine == "copilot-sdk" and _client is None:
+        try:
+            await ensure_copilot_client()
+            base["connected"] = True
+            base["cli_version"] = _cli_status_cache.get("cli_version")
+            base["protocol_version"] = _cli_status_cache.get("protocol_version")
+        except Exception as exc:
+            base["connected"] = False
+            base["error"] = str(exc)
+    return base
+
+
+def _sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+def _parse_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        return {"raw": raw}
+
+
+def _strip_think_tags(text: str) -> str:
+    if not text:
+        return ""
+    return _THINK_TAG_RE.sub("", text).strip()
+
+
+def _ollama_reasoning_effort(byok_cfg: dict[str, Any]) -> str | None:
+    """Only pass reasoning_effort='low' to Ollama models known to support thinking.
+
+    Passing reasoning_effort to non-thinking models (e.g. qwen2.5-coder, gemma3, llama3)
+    causes Ollama to reject the request with HTTP 400 '"<model>" does not support thinking'.
+    Conversely, omitting reasoning_effort on models like muse-glimmer defaults them to
+    Ollama's 'high' thinking mode which burns minutes of chain-of-thought.
+    """
+    if byok_cfg.get("provider_type") != "ollama":
+        return None
+    mid = str(byok_cfg.get("model_id") or "").strip().lower()
+    if mid.startswith(("qwen3", "muse-glimmer", "deepseek-r1", "qwq", "gpt-oss", "magistral")):
+        return "low"
+    return None
+
+
+def _build_prompt_and_attachments(
+    session: Session,
+    conversation_id: int,
+    user_msg: Message | None,
+    *,
+    supports_vision: bool,
+    continuation_note: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """Build user prompt text + native Copilot SDK `BlobAttachment`s for screenshots."""
+    if user_msg is None:
+        return (
+            continuation_note
+            or "The human-approved action above has completed. Summarize the exact result concisely for the user.",
+            [],
+        )
+
+    text_blocks: list[str] = [user_msg.content]
+    sdk_attachments: list[dict[str, Any]] = []
+    attachments = (user_msg.meta or {}).get("attachments") or []
+
+    for att in attachments:
+        if not isinstance(att, dict) or not att.get("id"):
+            continue
+        fid = int(att["id"])
+        found = get_session_file_path(session, conversation_id, fid)
+        if not found:
+            continue
+        sf, path = found
+        mime = sf.mime_type or "application/octet-stream"
+        if mime.startswith("image/"):
+            try:
+                raw = path.read_bytes()
+                if supports_vision and len(raw) <= 6 * 1024 * 1024:
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    sdk_attachments.append({
+                        "type": "blob",
+                        "data": b64,
+                        "mimeType": mime,
+                        "displayName": sf.filename,
+                    })
+                    text_blocks.append(
+                        f"[Attached Screenshot/Image: {sf.filename} ({mime}, {sf.size_bytes} bytes, saved in sandbox as `{sf.filename}`)]"
+                    )
+                else:
+                    text_blocks.append(
+                        f"[Attached Screenshot/Image: {sf.filename} ({mime}, {sf.size_bytes} bytes). "
+                        "Note: image pixel inspection is not available with the currently active configuration.]"
+                    )
+            except OSError:
+                continue
+        elif sf.filename.lower().endswith(".pdf") or mime == "application/pdf":
+            extracted = ""
+            try:
+                reader = PdfReader(io.BytesIO(path.read_bytes()))
+                pages = [f"[Page {i + 1}]\n{(p.extract_text() or '').strip()}" for i, p in enumerate(reader.pages[:25])]
+                extracted = "\n\n".join(p for p in pages if p.strip())
+            except Exception as exc:
+                extracted = f"(Could not extract PDF text: {exc})"
+            snippet = extracted[:12000] + ("\n...[truncated]" if len(extracted) > 12000 else "")
+            text_blocks.append(
+                f"[Attached PDF: {sf.filename} ({sf.size_bytes} bytes, saved in sandbox as `{sf.filename}`)]\n{snippet}"
+            )
+        elif sf.filename.lower().endswith((".xlsx", ".xlsm")) or "spreadsheetml" in mime:
+            try:
+                extracted = extract_xlsx_summary(path.read_bytes())
+            except Exception as exc:
+                extracted = f"(Could not parse Excel workbook: {exc})"
+            snippet = extracted[:12000] + ("\n...[truncated]" if len(extracted) > 12000 else "")
+            text_blocks.append(
+                f"[Attached Excel Workbook: {sf.filename} ({sf.size_bytes} bytes, saved in sandbox as `{sf.filename}`)]\n{snippet}"
+            )
+        else:
+            try:
+                decoded = path.read_bytes()[:16000].decode("utf-8", errors="replace")
+            except OSError:
+                decoded = ""
+            snippet = decoded[:12000] + ("\n...[truncated]" if len(decoded) > 12000 else "")
+            text_blocks.append(
+                f"[Attached File: {sf.filename} ({mime}, {sf.size_bytes} bytes, saved in sandbox as `{sf.filename}`)]\n```\n{snippet}\n```"
+            )
+
+    return "\n\n".join(b for b in text_blocks if b).strip(), sdk_attachments
+
+
+def _format_prior_history_block(prior_messages: list[Message], max_items: int = 16) -> str:
+    """Format recent PostgreSQL conversation messages so multi-turn memory survives model/agent switches."""
+    recent = [m for m in prior_messages if m.role in ("user", "assistant", "tool")][-max_items:]
+    if not recent:
+        return ""
+    lines: list[str] = ["\nPRIOR CONVERSATION HISTORY (most recent turns, oldest first):"]
+    for m in recent:
+        body = (m.content or "").strip()
+        if not body:
+            continue
+        if len(body) > 1400:
+            body = body[:1400] + " ...[truncated]"
+        if m.role == "user":
+            lines.append(f"User: {body}")
+        elif m.role == "assistant":
+            lines.append(f"Assistant: {body}")
+        elif m.role == "tool":
+            lines.append(f"Tool[{m.name or 'tool'}]: {body[:700]}")
+    return "\n".join(lines) + "\n"
+
+
+def _skill_directories_for_session(skill_packages: list[dict[str, Any]]) -> list[str]:
+    """Return on-disk Skill Studio directories containing `SKILL.md` for native Copilot SDK discovery."""
+    if not skill_packages or not SKILLS_ROOT.exists():
+        return []
+    has_skill_md = any((SKILLS_ROOT / p["slug"] / "SKILL.md").is_file() for p in skill_packages if p.get("slug"))
+    return [str(SKILLS_ROOT)] if has_skill_md else []
+
+
+def _build_custom_agents_config(
+    agent: AgentDefinition,
+    all_specialists: list[AgentDefinition],
+    exposed_tool_names: set[str],
+) -> list[dict[str, Any]]:
+    """Convert PostgreSQL Agents Studio definitions into Copilot SDK `CustomAgentConfig` entries."""
+    if agent.slug != "prime":
+        return []
+    out: list[dict[str, Any]] = []
+    for sp in all_specialists:
+        if not sp.enabled or sp.slug == "prime":
+            continue
+        sp_tools = [t for t in (sp.tools or []) if t in exposed_tool_names]
+        cfg: dict[str, Any] = {
+            "name": sp.slug,
+            "display_name": sp.name,
+            "description": sp.description or f"{sp.name} ({sp.role})",
+            "prompt": sp.system_prompt or f"You are {sp.name}, an enterprise operations specialist.",
+            "infer": True,
+        }
+        if sp_tools:
+            cfg["tools"] = sp_tools
+        out.append(cfg)
+    return out
+
+
+async def _run_sdk_specialist_delegation(
+    *,
+    client: CopilotClient,
+    session: Session,
+    conversation: Conversation,
+    ctx: ToolContext,
+    specialist: AgentDefinition,
+    task: str,
+    byok: dict[str, Any],
+    mode: str,
+    db_lock: asyncio.Lock,
+    artifacts: list[dict[str, Any]],
+    tool_trace: list[dict[str, Any]],
+    pending_created: list[PendingAction],
+    pending_holder: dict[str, Message | None],
+    session_perms: set[str],
+    push_sse: Callable[[str], None],
+    emit_activity: Callable[..., str],
+    icon_for_tool: Callable[[str, str], str],
+    owner_agent_for_tool: Callable[[str, str], str],
+    skill_dirs: list[str],
+) -> dict[str, Any]:
+    """Execute a specialist agent subtask in a dedicated child `CopilotSession` with BYOK."""
+    registry = get_provider_registry()
+    sub_byok = byok
+    if specialist.default_model:
+        try:
+            sub_byok = registry.build_copilot_byok_config(specialist.default_model)
+        except ProviderError:
+            sub_byok = byok
+
+    custom_map = custom_tools_for_app(ctx.app)
+    allowed = set(specialist.tools or [])
+    allowed.discard("delegate_to_agent")
+    schemas = schemas_for_mode(
+        mode,
+        has_app=ctx.app is not None,
+        app=ctx.app,
+        allowed_tools=allowed if allowed else None,
+        include_delegation=False,
+        is_first_comer=ctx.is_first_comer,
+        allow_dashboard_studio=is_feature_enabled(session, "first_comer_dashboard_studio"),
+        allow_code_sandbox=is_feature_enabled(session, "first_comer_code_sandbox"),
+    )
+
+    sub_tools, sub_tool_names = _wrap_optimus_tools(
+        schemas=schemas,
+        custom_map=custom_map,
+        session=session,
+        conversation=conversation,
+        ctx=ctx,
+        active_agent=specialist,
+        mode=mode,
+        db_lock=db_lock,
+        artifacts=artifacts,
+        tool_trace=tool_trace,
+        pending_created=pending_created,
+        pending_holder=pending_holder,
+        session_perms=session_perms,
+        push_sse=push_sse,
+        emit_activity=emit_activity,
+        icon_for_tool=icon_for_tool,
+        owner_agent_for_tool=owner_agent_for_tool,
+        delegation_runner=None,
+    )
+
+    sandbox_dir = str(conversation_dir(conversation.id))
+    avail = list(sub_tool_names)
+    if skill_dirs:
+        avail.append("builtin:skill")
+
+    def sub_permission(req: PermissionRequest, _inv: Any) -> Any:
+        return _evaluate_sdk_permission(
+            req,
+            sandbox_dir=sandbox_dir,
+            session=session,
+            ctx=ctx,
+            owner_agent=specialist.name,
+            emit_activity=emit_activity,
+            push_sse=push_sse,
+        )
+
+    sub_prompt = (
+        f"{specialist.system_prompt}\n\n"
+        f"You are executing a delegated subtask for Prime in {mode} mode.\n"
+        f"Application: {ctx.app.name if ctx.app else 'None'} ({ctx.environment}).\n"
+        "Use your tools to gather real evidence, never fabricate IDs or values, and return crisp Markdown without emojis."
+    )
+
+    child = await client.create_session(
+        model=sub_byok["model_id"],
+        provider=sub_byok["provider_config"],  # type: ignore[arg-type]
+        tools=sub_tools if sub_byok["supports_tools"] else [],
+        available_tools=avail if sub_byok["supports_tools"] else [],
+        working_directory=sandbox_dir,
+        enable_skills=bool(skill_dirs),
+        skill_directories=skill_dirs or None,
+        system_message={"mode": "replace", "content": sub_prompt},
+        reasoning_effort=_ollama_reasoning_effort(sub_byok),
+        streaming=False,
+        on_permission_request=sub_permission,
+    )
+    try:
+        reply = await child.send_and_wait(task, timeout=min(90.0, get_settings().llm_timeout_seconds))
+        raw_text = getattr(getattr(reply, "data", None), "content", "") if reply else ""
+        cleaned = clean_enterprise_markdown(_strip_think_tags(str(raw_text or "")))
+        return {
+            "agent": specialist.name,
+            "agent_slug": specialist.slug,
+            "result": cleaned or f"{specialist.name} completed its step.",
+            "pending_approval": bool(pending_created),
+        }
+    finally:
+        try:
+            await child.disconnect()
+        except Exception:
+            pass
+
+
+def _evaluate_sdk_permission(
+    req: PermissionRequest,
+    *,
+    sandbox_dir: str,
+    session: Session,
+    ctx: ToolContext,
+    owner_agent: str,
+    emit_activity: Callable[..., str],
+    push_sse: Callable[[str], None],
+) -> Any:
+    """Official Copilot SDK `on_permission_request` security gate."""
+    if isinstance(req, PermissionRequestShell):
+        cmd_text = getattr(req, "full_command_text", "") or ""
+        blocked_reason = check_destructive_command(cmd_text)
+        if blocked_reason:
+            push_sse(
+                emit_activity(
+                    "blocked",
+                    "shield",
+                    owner_agent,
+                    "Blocked destructive shell command",
+                    detail=blocked_reason,
+                    status="error",
+                )
+            )
+            record_audit(session, ctx.user.id, "command.blocked", "sdk.shell", {"reason": blocked_reason, "payload": cmd_text[:200]})
+            session.commit()
+            return PermissionDecisionReject(feedback=f"Blocked by Pfizer safety policy: {blocked_reason}")
+        return PermissionDecisionReject(
+            feedback="Direct host shell execution is disabled. Use Optimus approval-gated tool `run_shell_command`."
+        )
+
+    if isinstance(req, PermissionRequestCustomTool):
+        tool_name = getattr(req, "tool_name", "") or ""
+        args = _parse_args(getattr(req, "args", None))
+        if tool_name in ("run_shell_command", "run_python_script"):
+            raw_code = str(args.get("command") or args.get("code") or "")
+            blocked_reason = check_destructive_command(raw_code)
+            if blocked_reason:
+                push_sse(
+                    emit_activity(
+                        "blocked",
+                        "shield",
+                        owner_agent,
+                        f"Blocked destructive command ({tool_name})",
+                        detail=blocked_reason,
+                        status="error",
+                    )
+                )
+                record_audit(session, ctx.user.id, "command.blocked", tool_name, {"reason": blocked_reason, "payload": raw_code[:200]})
+                session.commit()
+                return PermissionDecisionReject(feedback=f"Blocked by safety policy: {blocked_reason}")
+        return PermissionDecisionApproveOnce()
+
+    if isinstance(req, PermissionRequestRead):
+        target_path = str(getattr(req, "resolved_path", None) or getattr(req, "path", "") or "")
+        try:
+            resolved = Path(target_path).resolve()
+            allowed_roots = [Path(sandbox_dir).resolve(), SKILLS_ROOT.resolve()]
+            if any(resolved == root or root in resolved.parents for root in allowed_roots):
+                return PermissionDecisionApproveOnce()
+        except Exception:
+            pass
+        return PermissionDecisionReject(feedback="File read restricted to conversation sandbox and Skill Studio packages.")
+
+    return PermissionDecisionReject(feedback="Action restricted to Optimus registered sandboxed tools.")
+
+
+def _wrap_optimus_tools(
+    *,
+    schemas: list[dict[str, Any]],
+    custom_map: dict[str, dict[str, Any]],
+    session: Session,
+    conversation: Conversation,
+    ctx: ToolContext,
+    active_agent: AgentDefinition,
+    mode: str,
+    db_lock: asyncio.Lock,
+    artifacts: list[dict[str, Any]],
+    tool_trace: list[dict[str, Any]],
+    pending_created: list[PendingAction],
+    pending_holder: dict[str, Message | None],
+    session_perms: set[str],
+    push_sse: Callable[[str], None],
+    emit_activity: Callable[..., str],
+    icon_for_tool: Callable[[str, str], str],
+    owner_agent_for_tool: Callable[[str, str], str],
+    delegation_runner: Callable[[str, str], Any] | None,
+) -> tuple[list[Tool], list[str]]:
+    """Wrap Optimus tool definitions into native `copilot.Tool` instances."""
+    sdk_tools: list[Tool] = []
+    tool_names: list[str] = []
+    schema_inspected = {"done": False}
+
+    for entry in schemas:
+        fn = entry.get("function") or {}
+        tool_name = str(fn.get("name") or "").strip()
+        if not tool_name:
+            continue
+        description = str(fn.get("description") or "")
+        parameters = fn.get("parameters") or {"type": "object", "properties": {}}
+
+        spec = TOOL_BY_NAME.get(tool_name)
+        custom_spec = custom_map.get(tool_name)
+        tool_kind = (
+            spec.kind
+            if spec
+            else (str(custom_spec.get("kind") or "read") if custom_spec else "read")
+        )
+        tool_source = (
+            spec.source
+            if spec
+            else (str(custom_spec.get("source") or "Custom") if custom_spec else "Orchestrator")
+        )
+        owner_agent = owner_agent_for_tool(tool_name, active_agent.name)
+
+        is_write = tool_kind == "write"
+        needs_human_approval = is_write and mode == "Agent" and tool_name not in session_perms
+
+        def _make_handler(
+            _tname: str = tool_name,
+            _tkind: str = tool_kind,
+            _tsource: str = tool_source,
+            _owner: str = owner_agent,
+            _is_write: bool = is_write,
+        ):
+            async def _handler(invocation: ToolInvocation) -> ToolResult:
+                call_id = invocation.tool_call_id or f"sdk_{_tname}"
+                args = _parse_args(invocation.arguments)
+
+                # Guard Data Analyst SQL sequence (inspect schema before querying)
+                if _tname == "inspect_database_schema":
+                    schema_inspected["done"] = True
+                elif _tname == "run_readonly_sql_query" and not schema_inspected["done"]:
+                    hint = {
+                        "deferred": True,
+                        "message": "Call `inspect_database_schema` first to inspect exact table/column names before running SQL.",
+                    }
+                    return ToolResult(text_result_for_llm=json.dumps(hint), result_type="success")
+
+                # Specialist delegation via child Copilot SDK session
+                if _tname == "delegate_to_agent" and delegation_runner is not None:
+                    target_slug = str(args.get("agent_slug") or "").strip().lower()
+                    sub_task = str(args.get("task") or "").strip()
+                    async with db_lock:
+                        target = get_agent_by_slug(session, target_slug)
+                    if not target or not target.enabled:
+                        return ToolResult(
+                            text_result_for_llm=json.dumps({"error": f"Specialist agent '{target_slug}' is unavailable or disabled."}),
+                            result_type="failure",
+                        )
+                    push_sse(
+                        emit_activity(
+                            "delegating",
+                            target.icon or "sparkle",
+                            target.name,
+                            f"Prime delegated subtask to {target.name}",
+                            detail=sub_task[:140],
+                            status="done",
+                        )
+                    )
+                    sub_res = await delegation_runner(target_slug, sub_task)
+                    async with db_lock:
+                        session.add(Message(
+                            conversation_id=conversation.id,
+                            role="tool",
+                            tool_call_id=call_id,
+                            name=_tname,
+                            content=json.dumps(sub_res, default=str),
+                        ))
+                        session.commit()
+                    return ToolResult(text_result_for_llm=json.dumps(sub_res, default=str), result_type="success")
+
+                # Hard destructive command blocker (defense-in-depth alongside on_permission_request)
+                if _tname in ("run_shell_command", "run_python_script"):
+                    raw_code = str(args.get("command") or args.get("code") or "")
+                    blocked_reason = check_destructive_command(raw_code)
+                    if blocked_reason:
+                        blocked_payload = {"error": f"Blocked by safety policy: {blocked_reason}"}
+                        push_sse(
+                            emit_activity(
+                                "blocked",
+                                "shield",
+                                _owner,
+                                f"Blocked destructive command ({_tname})",
+                                detail=blocked_reason,
+                                status="error",
+                            )
+                        )
+                        async with db_lock:
+                            record_audit(session, ctx.user.id, "command.blocked", _tname, {"reason": blocked_reason, "payload": raw_code[:200]})
+                            session.add(Message(
+                                conversation_id=conversation.id,
+                                role="tool",
+                                tool_call_id=call_id,
+                                name=_tname,
+                                content=json.dumps(blocked_payload),
+                            ))
+                            session.commit()
+                        tool_trace.append({
+                            "id": call_id,
+                            "tool": _tname,
+                            "source": _tsource,
+                            "agent": _owner,
+                            "kind": "write",
+                            "status": "error",
+                            "arguments": args,
+                        })
+                        push_sse(_sse("tool_result", {"id": call_id, "tool": _tname, "source": _tsource, "agent": _owner, "status": "error", "artifact": None}))
+                        return ToolResult(
+                            text_result_for_llm=json.dumps(blocked_payload),
+                            result_type="denied",
+                            error=blocked_reason,
+                        )
+
+                # Write / command tools
+                if _is_write:
+                    if mode != "Agent":
+                        return ToolResult(
+                            text_result_for_llm=json.dumps({"error": "Write and command execution tools are disabled outside Agent mode."}),
+                            result_type="denied",
+                        )
+
+                    # Already granted "Allow for Session"
+                    if _tname in session_perms:
+                        push_sse(
+                            emit_activity(
+                                "session_allowed",
+                                "shield",
+                                _owner,
+                                f"Auto-approved via session permission: {_tname}",
+                                detail=describe_action(_tname, args, ctx),
+                                status="done",
+                            )
+                        )
+                        push_sse(_sse("tool_start", {"id": call_id, "tool": _tname, "source": _tsource, "agent": _owner, "arguments": args}))
+                        async with db_lock:
+                            result, artifact = await execute_tool(session, ctx, _tname, args)
+                            record_audit(session, ctx.user.id, "action.session_allowed", _tname, {"arguments": args, "ok": "error" not in result})
+                            session.add(Message(
+                                conversation_id=conversation.id,
+                                role="tool",
+                                tool_call_id=call_id,
+                                name=_tname,
+                                content=json.dumps(result, default=str),
+                                meta={"artifact": artifact, "session_allowed": True} if artifact else {"session_allowed": True},
+                            ))
+                            session.commit()
+                        if artifact:
+                            artifacts.append(artifact)
+                        tstatus = "error" if "error" in result else "ok"
+                        tool_trace.append({
+                            "id": call_id,
+                            "tool": _tname,
+                            "source": _tsource,
+                            "agent": _owner,
+                            "kind": "write",
+                            "status": tstatus,
+                            "arguments": args,
+                        })
+                        push_sse(_sse("tool_result", {"id": call_id, "tool": _tname, "source": _tsource, "agent": _owner, "status": tstatus, "artifact": artifact}))
+                        return ToolResult(
+                            text_result_for_llm=json.dumps(result, default=str),
+                            result_type="failure" if tstatus == "error" else "success",
+                        )
+
+                    # Pause for explicit Allow Once / Allow for Session / Reject (is_terminal=True halts turn!)
+                    summary = describe_action(_tname, args, ctx)
+                    async with db_lock:
+                        try:
+                            holder_msg = pending_holder.get("assistant_msg")
+                            call_entry = {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": _tname, "arguments": json.dumps(args, default=str)},
+                            }
+                            if holder_msg is None:
+                                holder_msg = Message(
+                                    conversation_id=conversation.id,
+                                    role="assistant",
+                                    content="",
+                                    tool_calls=[call_entry],
+                                    meta={
+                                        "mode": mode,
+                                        "agent": active_agent.name,
+                                        "agent_slug": active_agent.slug,
+                                        "engine": "github-copilot-sdk",
+                                    },
+                                )
+                                session.add(holder_msg)
+                                session.commit()
+                                session.refresh(holder_msg)
+                                pending_holder["assistant_msg"] = holder_msg
+                            else:
+                                existing_calls = list(holder_msg.tool_calls or [])
+                                existing_calls.append(call_entry)
+                                holder_msg.tool_calls = existing_calls
+                                session.add(holder_msg)
+                                session.commit()
+
+                            action = PendingAction(
+                                conversation_id=conversation.id,
+                                message_id=holder_msg.id,
+                                tool_call_id=call_id,
+                                tool=_tname,
+                                arguments=args,
+                                summary=summary,
+                                status="pending",
+                            )
+                            session.add(action)
+                            record_audit(session, ctx.user.id, "action.proposed", _tname, {"summary": summary, "arguments": args})
+                            session.commit()
+                            session.refresh(action)
+                        except Exception as db_exc:
+                            session.rollback()
+                            logger.exception("Failed creating PendingAction for %s", _tname)
+                            return ToolResult(
+                                text_result_for_llm=json.dumps({"error": f"Approval gate failed: {db_exc}"}),
+                                result_type="failure",
+                                error=str(db_exc),
+                            )
+                    pending_created.append(action)
+                    tool_trace.append({
+                        "id": call_id,
+                        "tool": _tname,
+                        "source": _tsource,
+                        "agent": _owner,
+                        "kind": "write",
+                        "status": "pending_approval",
+                        "summary": summary,
+                        "action_id": action.id,
+                    })
+                    push_sse(
+                        emit_activity(
+                            "approval",
+                            "shield",
+                            _owner,
+                            f"Waiting for your approval: {summary}",
+                            detail="Choose Allow Once, Allow for Session, or Reject",
+                            status="pending",
+                        )
+                    )
+                    push_sse(
+                        _sse(
+                            "approval_required",
+                            {
+                                "action": {
+                                    "id": action.id,
+                                    "conversation_id": action.conversation_id,
+                                    "tool": action.tool,
+                                    "source": _tsource,
+                                    "agent": _owner,
+                                    "summary": action.summary,
+                                    "arguments": action.arguments,
+                                    "status": action.status,
+                                    "can_allow_session": True,
+                                }
+                            },
+                        )
+                    )
+                    return ToolResult(
+                        text_result_for_llm=json.dumps({
+                            "status": "awaiting_human_approval",
+                            "action_id": action.id,
+                            "summary": summary,
+                        }),
+                        result_type="success",
+                    )
+
+                # Read / File / Browser / DQL / SQL / Config / Skill tool: execute immediately
+                push_sse(
+                    emit_activity(
+                        "tool",
+                        icon_for_tool(_tname, _tsource),
+                        _owner,
+                        f"{_owner} running {_tname.replace('_', ' ')}",
+                        detail=str(args.get("sql") or args.get("dql") or args.get("url") or args.get("filename") or args.get("number") or "")[:120],
+                        status="done",
+                    )
+                )
+                push_sse(_sse("tool_start", {"id": call_id, "tool": _tname, "source": _tsource, "agent": _owner, "arguments": args}))
+                async with db_lock:
+                    result, artifact = await execute_tool(session, ctx, _tname, args)
+                    record_audit(session, ctx.user.id, "tool.read", _tname, {"agent": _owner, "arguments": args, "ok": "error" not in result})
+                    session.add(Message(
+                        conversation_id=conversation.id,
+                        role="tool",
+                        tool_call_id=call_id,
+                        name=_tname,
+                        content=json.dumps(result, default=str),
+                        meta={"artifact": artifact} if artifact else {},
+                    ))
+                    session.commit()
+                if artifact:
+                    artifacts.append(artifact)
+                tstatus = "error" if "error" in result else "ok"
+                tool_trace.append({
+                    "id": call_id,
+                    "tool": _tname,
+                    "source": _tsource,
+                    "agent": _owner,
+                    "kind": "read",
+                    "status": tstatus,
+                    "arguments": args,
+                })
+                push_sse(_sse("tool_result", {"id": call_id, "tool": _tname, "source": _tsource, "agent": _owner, "status": tstatus, "artifact": artifact}))
+                return ToolResult(
+                    text_result_for_llm=json.dumps(result, default=str),
+                    result_type="failure" if tstatus == "error" else "success",
+                )
+
+            return _handler
+
+        sdk_tools.append(
+            Tool(
+                name=tool_name,
+                description=description,
+                handler=_make_handler(),
+                parameters=parameters,
+                skip_permission=not is_write,
+                defer="never",
+                is_terminal=needs_human_approval,
+            )
+        )
+        tool_names.append(tool_name)
+
+    return sdk_tools, tool_names
+
+
+async def stream_copilot_sdk_turn(
+    *,
+    session: Session,
+    conversation: Conversation,
+    ctx: ToolContext,
+    agent: AgentDefinition,
+    all_specialists: list[AgentDefinition],
+    skill_packages: list[dict[str, Any]],
+    model_ref: str | None,
+    mode: str,
+    incident_number: str | None,
+    user_msg: Message | None,
+    prior_messages: list[Message],
+    system_prompt: str,
+    allowed_names: set[str] | None,
+    emit_activity: Callable[..., str],
+    activities: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    tool_trace: list[dict[str, Any]],
+    pending_created: list[PendingAction],
+    icon_for_tool: Callable[[str, str], str],
+    owner_agent_for_tool: Callable[[str, str], str],
+    derive_skill_and_diagram: Callable[[ToolContext, list[dict[str, Any]], str, str], tuple[str, list[str]]],
+    continuation_note: str = "",
+) -> AsyncIterator[str]:
+    """Execute one streaming agent turn through official `github-copilot-sdk` with BYOK."""
+    registry = get_provider_registry()
+    try:
+        byok = registry.build_copilot_byok_config(model_ref)
+    except ProviderError as exc:
+        yield _sse("error", {"message": str(exc)})
+        return
+
+    try:
+        client = await ensure_copilot_client()
+    except Exception as exc:
+        yield _sse("error", {"message": f"Prime runtime failed to start: {exc}"})
+        return
+
+    session_perms = set(conversation.session_permissions or [])
+    sandbox_dir = str(conversation_dir(conversation.id))
+    skill_dirs = _skill_directories_for_session(skill_packages)
+    custom_map = custom_tools_for_app(ctx.app)
+    schemas = schemas_for_mode(
+        mode,
+        has_app=ctx.app is not None,
+        app=ctx.app,
+        allowed_tools=allowed_names,
+        include_delegation=(agent.slug == "prime" and not ctx.is_first_comer),
+        is_first_comer=ctx.is_first_comer,
+        allow_dashboard_studio=is_feature_enabled(session, "first_comer_dashboard_studio"),
+        allow_code_sandbox=is_feature_enabled(session, "first_comer_code_sandbox"),
+    )
+
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    db_lock = asyncio.Lock()
+    pending_holder: dict[str, Message | None] = {"assistant_msg": None}
+
+    def push_sse(chunk: str) -> None:
+        queue.put_nowait(("sse", chunk))
+
+    async def _delegate(target_slug: str, sub_task: str) -> dict[str, Any]:
+        async with db_lock:
+            target = get_agent_by_slug(session, target_slug)
+        if not target or not target.enabled:
+            return {"error": f"Specialist agent '{target_slug}' is unavailable or disabled."}
+        return await _run_sdk_specialist_delegation(
+            client=client,
+            session=session,
+            conversation=conversation,
+            ctx=ctx,
+            specialist=target,
+            task=sub_task,
+            byok=byok,
+            mode=mode,
+            db_lock=db_lock,
+            artifacts=artifacts,
+            tool_trace=tool_trace,
+            pending_created=pending_created,
+            pending_holder=pending_holder,
+            session_perms=session_perms,
+            push_sse=push_sse,
+            emit_activity=emit_activity,
+            icon_for_tool=icon_for_tool,
+            owner_agent_for_tool=owner_agent_for_tool,
+            skill_dirs=skill_dirs,
+        )
+
+    sdk_tools, sdk_tool_names = _wrap_optimus_tools(
+        schemas=schemas,
+        custom_map=custom_map,
+        session=session,
+        conversation=conversation,
+        ctx=ctx,
+        active_agent=agent,
+        mode=mode,
+        db_lock=db_lock,
+        artifacts=artifacts,
+        tool_trace=tool_trace,
+        pending_created=pending_created,
+        pending_holder=pending_holder,
+        session_perms=session_perms,
+        push_sse=push_sse,
+        emit_activity=emit_activity,
+        icon_for_tool=icon_for_tool,
+        owner_agent_for_tool=owner_agent_for_tool,
+        delegation_runner=_delegate if agent.slug == "prime" else None,
+    )
+
+    avail_tools: list[str] = []
+    custom_agents_cfg: list[dict[str, Any]] | None = None
+    is_local_ollama = byok.get("provider_type") == "ollama"
+    if byok["supports_tools"]:
+        avail_tools = list(sdk_tool_names)
+        if skill_dirs:
+            avail_tools.append("builtin:skill")
+        # Cloud models can use native Copilot SDK `builtin:task` subagents; local Ollama models
+        # already have our lightweight `delegate_to_agent` tool and stay 5x faster without
+        # duplicating 6 full specialist prompts into every turn's prefill.
+        if not is_local_ollama:
+            ca = _build_custom_agents_config(agent, all_specialists, set(sdk_tool_names))
+            if ca:
+                custom_agents_cfg = ca
+                avail_tools.append("builtin:task")
+
+    prompt_text, sdk_attachments = _build_prompt_and_attachments(
+        session,
+        conversation.id,
+        user_msg,
+        supports_vision=bool(byok["supports_vision"]),
+        continuation_note=continuation_note,
+    )
+    history_block = _format_prior_history_block(prior_messages)
+    full_system_prompt = system_prompt + (f"\n{history_block}" if history_block else "")
+
+    model_caps = (
+        ModelCapabilitiesOverride(supports=ModelSupportsOverride(vision=True))
+        if byok["supports_vision"]
+        else None
+    )
+
+    streamed_chunks: list[str] = []
+    final_msg_fallback = {"text": ""}
+    reasoning_announced = {"done": False}
+    sdk_error_msg = {"text": ""}
+
+    def on_sdk_event(ev: SessionEvent) -> None:
+        etype = ev.type
+        data = ev.data
+        if etype == SessionEventType.ASSISTANT_MESSAGE_DELTA:
+            delta = getattr(data, "delta_content", "") or ""
+            if delta:
+                streamed_chunks.append(delta)
+                push_sse(_sse("token", {"text": delta}))
+        elif etype == SessionEventType.ASSISTANT_MESSAGE:
+            content = getattr(data, "content", "") or ""
+            if content:
+                final_msg_fallback["text"] = content
+        elif etype == SessionEventType.ASSISTANT_INTENT:
+            intent = str(getattr(data, "intent", "") or "").strip()
+            if intent:
+                push_sse(emit_activity("intent", "sparkle", agent.name, intent, status="done"))
+        elif etype == SessionEventType.ASSISTANT_REASONING_DELTA:
+            if not reasoning_announced["done"]:
+                reasoning_announced["done"] = True
+                push_sse(
+                    emit_activity(
+                        "thinking",
+                        "sparkle",
+                        agent.name,
+                        f"{agent.name} thinking...",
+                        status="done",
+                    )
+                )
+        elif etype == SessionEventType.SKILL_INVOKED:
+            sk_name = str(getattr(data, "name", "") or "skill")
+            push_sse(
+                emit_activity(
+                    "skill",
+                    "book",
+                    agent.name,
+                    f"Loaded skill: {sk_name}",
+                    detail=str(getattr(data, "description", "") or "")[:120],
+                    status="done",
+                )
+            )
+        elif etype == SessionEventType.SUBAGENT_STARTED:
+            disp = str(getattr(data, "agent_display_name", "") or getattr(data, "agent_name", "Specialist"))
+            desc = str(getattr(data, "agent_description", "") or "")
+            push_sse(
+                emit_activity(
+                    "delegating",
+                    "star",
+                    disp,
+                    f"Delegated to {disp}",
+                    detail=desc[:120],
+                    status="done",
+                )
+            )
+        elif etype == SessionEventType.SUBAGENT_COMPLETED:
+            disp = str(getattr(data, "agent_display_name", "") or getattr(data, "agent_name", "Specialist"))
+            push_sse(
+                emit_activity(
+                    "delegating",
+                    "check",
+                    disp,
+                    f"Subagent {disp} completed",
+                    status="done",
+                )
+            )
+        elif etype == SessionEventType.SUBAGENT_FAILED:
+            disp = str(getattr(data, "agent_display_name", "") or getattr(data, "agent_name", "Specialist"))
+            err = str(getattr(data, "error", "") or "")
+            push_sse(
+                emit_activity(
+                    "delegating",
+                    "alert",
+                    disp,
+                    f"Subagent {disp} failed",
+                    detail=err[:140],
+                    status="error",
+                )
+            )
+        elif etype == SessionEventType.TOOL_EXECUTION_PROGRESS:
+            msg = str(getattr(data, "progress_message", "") or "").strip()
+            if msg:
+                push_sse(emit_activity("tool", "sparkle", agent.name, msg[:120], status="done"))
+        elif etype == SessionEventType.SESSION_ERROR:
+            sdk_error_msg["text"] = str(getattr(data, "message", "") or "Prime session error")
+            queue.put_nowait(("error", sdk_error_msg["text"]))
+        elif etype == SessionEventType.SESSION_IDLE:
+            queue.put_nowait(("idle", None))
+
+    def on_permission(req: PermissionRequest, _inv: Any) -> Any:
+        return _evaluate_sdk_permission(
+            req,
+            sandbox_dir=sandbox_dir,
+            session=session,
+            ctx=ctx,
+            owner_agent=agent.name,
+            emit_activity=emit_activity,
+            push_sse=push_sse,
+        )
+
+    copilot_session = None
+    try:
+        copilot_session = await client.create_session(
+            model=byok["model_id"],
+            provider=byok["provider_config"],  # type: ignore[arg-type]
+            tools=sdk_tools if byok["supports_tools"] else [],
+            available_tools=avail_tools if byok["supports_tools"] else [],
+            custom_agents=custom_agents_cfg,  # type: ignore[arg-type]
+            working_directory=sandbox_dir,
+            enable_skills=bool(skill_dirs) and not is_local_ollama,
+            skill_directories=(skill_dirs or None) if not is_local_ollama else None,
+            model_capabilities=model_caps,
+            system_message={"mode": "replace", "content": full_system_prompt},
+            reasoning_effort=_ollama_reasoning_effort(byok),
+            streaming=True,
+            include_sub_agent_streaming_events=True,
+            on_permission_request=on_permission,
+            on_event=on_sdk_event,
+        )
+
+        await copilot_session.send(
+            prompt_text,
+            attachments=sdk_attachments or None,  # type: ignore[arg-type]
+        )
+
+        timeout_s = float(get_settings().llm_timeout_seconds)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+
+        while True:
+            remaining = max(0.5, deadline - loop.time())
+            try:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                sdk_error_msg["text"] = f"Request timed out after {int(timeout_s)}s. Please try again."
+                try:
+                    await copilot_session.abort()
+                except Exception:
+                    pass
+                break
+
+            if kind == "sse":
+                yield payload
+            elif kind == "error":
+                sdk_error_msg["text"] = str(payload or "Prime session error")
+                break
+            elif kind == "idle":
+                # Drain any already-queued SSE chunks before finishing
+                while not queue.empty():
+                    k2, p2 = queue.get_nowait()
+                    if k2 == "sse":
+                        yield p2
+                break
+    except Exception as exc:
+        yield _sse("error", {"message": f"Prime execution error: {exc}"})
+        return
+    finally:
+        if copilot_session is not None:
+            try:
+                await copilot_session.disconnect()
+            except Exception:
+                pass
+
+    if sdk_error_msg["text"] and not pending_created and not streamed_chunks and not final_msg_fallback["text"]:
+        yield _sse("error", {"message": sdk_error_msg["text"]})
+        return
+
+    raw_text = "".join(streamed_chunks) or final_msg_fallback["text"]
+    cleaned_text = clean_enterprise_markdown(_strip_think_tags(raw_text))
+
+    # Emit cleaned text or replace streamed text if Formatting Agent removed emojis/filler/<think>
+    if cleaned_text and not streamed_chunks:
+        yield _sse("token", {"text": cleaned_text})
+    elif streamed_chunks and cleaned_text != "".join(streamed_chunks):
+        yield _sse("replace_text", {"text": cleaned_text})
+
+    # If approval-gated write tool(s) paused the turn, update the persisted assistant turn & emit awaiting_approval
+    if pending_created:
+        assistant_msg = pending_holder.get("assistant_msg")
+        if assistant_msg is None:
+            assistant_msg = Message(
+                conversation_id=conversation.id,
+                role="assistant",
+                content=cleaned_text,
+            )
+            session.add(assistant_msg)
+            session.commit()
+            session.refresh(assistant_msg)
+        else:
+            assistant_msg.content = cleaned_text
+        assistant_msg.meta = {
+            "model": byok["model_ref"],
+            "mode": mode,
+            "agent": agent.name,
+            "agent_slug": agent.slug,
+            "engine": "github-copilot-sdk",
+            "sdk_version": copilot.__version__,
+            "cli_version": _cli_status_cache.get("cli_version"),
+            "artifacts": artifacts,
+            "tool_trace": tool_trace,
+            "activities": activities,
+        }
+        session.add(assistant_msg)
+        for act in pending_created:
+            if act.message_id != assistant_msg.id:
+                act.message_id = assistant_msg.id
+                session.add(act)
+        conversation.updated_at = utcnow()
+        session.add(conversation)
+        session.commit()
+        yield _sse("done", {
+            "conversation_id": conversation.id,
+            "message_id": assistant_msg.id,
+            "awaiting_approval": True,
+            "pending_action_ids": [a.id for a in pending_created],
+            "agent": agent.name,
+            "agent_slug": agent.slug,
+            "artifacts": artifacts,
+            "tool_trace": tool_trace,
+            "activities": activities,
+            "files": list_session_files(session, conversation.id),
+            "session_permissions": list(conversation.session_permissions or []),
+            "model": byok["model_ref"],
+            "mode": mode,
+            "engine": "github-copilot-sdk",
+        })
+        return
+
+    # Plan mode: auto-generate plan.md if model didn't write one explicitly
+    file_name = "plan.md" if mode == "Plan" else "operations-summary.md"
+    if mode == "Plan" and cleaned_text:
+        plan_file = save_text_file(
+            session,
+            conversation.id,
+            "plan.md",
+            cleaned_text,
+            description=f"Generated execution plan ({ctx.app.name if ctx.app else 'Optimus'})",
+            source="agent",
+        )
+        if not any(a.get("kind") == "file" and (a.get("data") or {}).get("id") == plan_file["id"] for a in artifacts):
+            artifacts.append({"kind": "file", "title": "plan.md", "data": plan_file})
+
+    skill_tier, diagram_steps = derive_skill_and_diagram(ctx, tool_trace, mode, agent.name)
+    if cleaned_text:
+        yield emit_activity(
+            "formatting",
+            "layout",
+            "Formatting Agent",
+            "Polished executive output (emoji-free, structured tables & copyable blocks)",
+            status="done",
+        )
+
+    session_files = list_session_files(session, conversation.id)
+    assistant_msg = Message(
+        conversation_id=conversation.id,
+        role="assistant",
+        content=cleaned_text,
+        meta={
+            "model": byok["model_ref"],
+            "mode": mode,
+            "agent": agent.name,
+            "agent_slug": agent.slug,
+            "engine": "github-copilot-sdk",
+            "sdk_version": copilot.__version__,
+            "cli_version": _cli_status_cache.get("cli_version"),
+            "skill": skill_tier,
+            "diagram": diagram_steps,
+            "file": file_name,
+            "artifacts": artifacts,
+            "tool_trace": tool_trace,
+            "activities": activities,
+        },
+    )
+    session.add(assistant_msg)
+    conversation.updated_at = utcnow()
+    session.add(conversation)
+    session.commit()
+    session.refresh(assistant_msg)
+
+    yield _sse("done", {
+        "conversation_id": conversation.id,
+        "message_id": assistant_msg.id,
+        "awaiting_approval": False,
+        "pending_action_ids": [],
+        "agent": agent.name,
+        "agent_slug": agent.slug,
+        "skill": skill_tier,
+        "diagram": diagram_steps,
+        "file": file_name,
+        "files": session_files,
+        "artifacts": artifacts,
+        "tool_trace": tool_trace,
+        "activities": activities,
+        "session_permissions": list(conversation.session_permissions or []),
+        "model": byok["model_ref"],
+        "mode": mode,
+        "engine": "github-copilot-sdk",
+    })

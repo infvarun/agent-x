@@ -1,0 +1,261 @@
+{
+  "id": "pfizer-sso",
+  "realm": "pfizer-sso",
+  "displayName": "Pfizer PingFederate SSO (Local)",
+  "displayNameHtml": "<strong>Pfizer Digital</strong> · PingFederate OAuth 2.0 (Local)",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "accessTokenLifespan": 28800,
+  "ssoSessionIdleTimeout": 28800,
+  "ssoSessionMaxLifespan": 43200,
+  "clients": [
+    {
+      "clientId": "optimus-web",
+      "name": "Optimus Operations Copilot",
+      "description": "Pfizer Digital Enterprise Application Operations Copilot (OAuth 2.0 PKCE)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": true,
+      "rootUrl": "http://localhost:8443",
+      "baseUrl": "http://localhost:8443",
+      "redirectUris": [
+        "http://localhost:8443/*",
+        "http://127.0.0.1:8443/*",
+        "http://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "http://localhost:8443",
+        "http://127.0.0.1:8443",
+        "http://localhost:5173"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8443/*##http://127.0.0.1:8443/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "pfizer-network-id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "ntid",
+            "claim.name": "ntid",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "pfizer-job-title",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "jobTitle",
+            "claim.name": "jobTitle",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "pfizer-ad-memberof-cn-groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "memberOf",
+            "claim.name": "memberOf",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "optimus-web-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "optimus-web",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "KIMA04",
+      "email": "alex.kim@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Alex",
+      "lastName": "Kim",
+      "attributes": {
+        "ntid": ["KIMA04"],
+        "jobTitle": ["Application Support Engineer"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-DPE-MEMBER,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "CHENM12",
+      "email": "maya.chen@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Maya",
+      "lastName": "Chen",
+      "attributes": {
+        "ntid": ["CHENM12"],
+        "jobTitle": ["Application Support Lead"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-DPE-LEAD,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "LEEJ08",
+      "email": "jordan.lee@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Jordan",
+      "lastName": "Lee",
+      "attributes": {
+        "ntid": ["LEEJ08"],
+        "jobTitle": ["Platform Admin"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-ADMIN,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-DPE-LEAD,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "SHAHP05",
+      "email": "priya.shah@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Priya",
+      "lastName": "Shah",
+      "attributes": {
+        "ntid": ["SHAHP05"],
+        "jobTitle": ["Clinical & Supply Systems Lead"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-CLINICAL-LEAD,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-SUPPLY-LEAD,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "PATELN09",
+      "email": "nina.patel@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Nina",
+      "lastName": "Patel",
+      "attributes": {
+        "ntid": ["PATELN09"],
+        "jobTitle": ["Site Reliability Engineer"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-DPE-MEMBER,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "HADDADO3",
+      "email": "omar.haddad@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Omar",
+      "lastName": "Haddad",
+      "attributes": {
+        "ntid": ["HADDADO3"],
+        "jobTitle": ["Application Support Engineer"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-DPE-MEMBER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-SUPPLY-MEMBER,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "LIUG02",
+      "email": "grace.liu@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Grace",
+      "lastName": "Liu",
+      "attributes": {
+        "ntid": ["LIUG02"],
+        "jobTitle": ["Integration Engineer"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-CLINICAL-MEMBER,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    },
+    {
+      "username": "DAVISR7",
+      "email": "rachel.davis@pfizer.com",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Rachel",
+      "lastName": "Davis",
+      "attributes": {
+        "ntid": ["DAVISR7"],
+        "jobTitle": ["Cloud Operations Lead"],
+        "memberOf": [
+          "CN=PFZ-OPT-BASE-USER,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-CLINICAL-LEAD,OU=Security Groups,DC=pfizer,DC=com",
+          "CN=PFZ-OPT-DPE-MEMBER,OU=Security Groups,DC=pfizer,DC=com"
+        ]
+      },
+      "credentials": [
+        { "type": "password", "value": "pfizer123", "temporary": false }
+      ]
+    }
+  ]
+}

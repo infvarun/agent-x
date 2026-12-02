@@ -1,0 +1,10 @@
+# =============================================================================
+# Optimus Demo Cache — Redis 7 (db0)
+# Manual apply:
+#   redis-cli -h 127.0.0.1 -p 6379 -a optimus_redis_pass < db/demo/04_redis_seed.redis
+# =============================================================================
+
+SET psp:session:active_count "1482"
+SET psp:rate_limit:copay_api "1200/min"
+HSET health:checkout p99_ms "420" error_rate "0.02%" status "HEALTHY"
+HSET cache:formulary:v4 entries "3420" region "US-East"

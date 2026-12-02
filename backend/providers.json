@@ -1,0 +1,72 @@
+{
+  "default_model": "ollama/qwen3:8b",
+  "providers": [
+    {
+      "id": "ollama",
+      "label": "Ollama (Local)",
+      "type": "ollama",
+      "base_url": "http://localhost:11434/v1",
+      "api_key_env": "",
+      "enabled": true,
+      "discover_models": true,
+      "headers": {},
+      "models": [
+        { "id": "qwen3:8b", "label": "Qwen 3 8B (Local)" }
+      ],
+      "notes": "Local Ollama OpenAI-compatible endpoint. Installed models are discovered automatically."
+    },
+    {
+      "id": "pfizer-mule",
+      "label": "Pfizer Mule AI Passthrough",
+      "type": "openai-compatible",
+      "base_url": "",
+      "base_url_env": "MULE_AI_BASE_URL",
+      "api_key_env": "MULE_AI_API_KEY",
+      "headers_env": {
+        "client_id": "MULE_CLIENT_ID",
+        "client_secret": "MULE_CLIENT_SECRET"
+      },
+      "enabled": false,
+      "discover_models": false,
+      "models": [
+        { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (Mule)" },
+        { "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (Mule)" },
+        { "id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5 (Mule)" },
+        { "id": "gpt-4.1", "label": "GPT-4.1 (Mule)" }
+      ],
+      "notes": "Enterprise route via Pfizer MuleSoft passthrough gateway supporting Gemini, Claude, and OpenAI models."
+    },
+    {
+      "id": "gemini",
+      "label": "Google Gemini",
+      "type": "openai-compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "enabled": false,
+      "discover_models": false,
+      "headers": {},
+      "models": [
+        { "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash" },
+        { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro" },
+        { "id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite" }
+      ],
+      "notes": "Direct Google AI Studio endpoint via OpenAI-compatible API. Set GEMINI_API_KEY or enter a key in Settings."
+    },
+    {
+      "id": "azure-openai",
+      "label": "Azure OpenAI",
+      "type": "openai-compatible",
+      "base_url": "",
+      "base_url_env": "AZURE_OPENAI_BASE_URL",
+      "api_key_env": "AZURE_OPENAI_API_KEY",
+      "enabled": false,
+      "discover_models": false,
+      "headers": {},
+      "models": [
+        { "id": "gpt-4.1", "label": "GPT-4.1 (Azure)" },
+        { "id": "gpt-4o", "label": "GPT-4o (Azure)" }
+      ],
+      "notes": "Azure OpenAI v1 endpoint (https://<resource>.openai.azure.com/openai/v1)."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "title": "Optimus — Pfizer Digital Application Operations Copilot",
+  "description": "Enterprise application support and operations copilot connecting ServiceNow ITSM, Dynatrace observability, team ownership, and BYOK AI models.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

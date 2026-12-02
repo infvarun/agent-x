@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: optimus-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: optimus
+      POSTGRES_PASSWORD: optimus_dev_password
+      POSTGRES_DB: optimus
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - optimus_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U optimus -d optimus"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1
+    container_name: optimus-pingfed-sso
+    restart: unless-stopped
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+    ports:
+      - "127.0.0.1:8180:8080"
+    volumes:
+      - ./docker/keycloak/pfizer-realm.json:/opt/keycloak/data/import/pfizer-realm.json:ro
+
+  mysql:
+    image: mysql:8.4
+    container_name: optimus-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: optimus_mysql_pass
+      MYSQL_DATABASE: pfizer_orders
+      MYSQL_USER: pfizer_ro
+      MYSQL_PASSWORD: optimus_mysql_pass
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - optimus_mysqldata:/var/lib/mysql
+      - ./docker/demo-dbs/mysql-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-poptimus_mysql_pass"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  mssql:
+    image: mcr.microsoft.com/azure-sql-edge:latest
+    container_name: optimus-mssql
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Optimus_Mssql_Pass1!"
+      MSSQL_PID: "Developer"
+    ports:
+      - "127.0.0.1:1433:1433"
+    volumes:
+      - optimus_mssqldata:/var/opt/mssql
+
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    container_name: optimus-oracle
+    restart: unless-stopped
+    environment:
+      ORACLE_PASSWORD: "Optimus_Oracle_Pass1"
+      APP_USER: "pfizer_clinical"
+      APP_USER_PASSWORD: "Optimus_Oracle_Pass1"
+    ports:
+      - "127.0.0.1:1521:1521"
+    volumes:
+      - optimus_oracledata:/opt/oracle/oradata
+
+  redis:
+    image: redis:7-alpine
+    container_name: optimus-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "optimus_redis_pass"]
+    ports:
+      - "127.0.0.1:6379:6379"
+
+volumes:
+  optimus_pgdata:
+  optimus_mysqldata:
+  optimus_mssqldata:
+  optimus_oracledata:
