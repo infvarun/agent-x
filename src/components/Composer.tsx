@@ -1,5 +1,6 @@
 import { type ClipboardEvent, type DragEvent, type FormEvent, useEffect, useRef, useState } from "react";
 import { formatBytes } from "../api";
+import { emitMascotBlur, emitMascotReading } from "../lib/mascotBus";
 import type { AgentDefinition, CopilotMode, ModelOption } from "../types";
 import { Icon, type Glyph } from "./Icons";
 
@@ -268,7 +269,15 @@ export function Composer({
       <textarea
         aria-label={`Message ${activeAgent?.name || "Prime"}`}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => {
+          onChange(e.target.value);
+          emitMascotReading(e.currentTarget, true);
+        }}
+        onFocus={(e) => emitMascotReading(e.currentTarget, false)}
+        onKeyUp={(e) => emitMascotReading(e.currentTarget, false)}
+        onClick={(e) => emitMascotReading(e.currentTarget, false)}
+        onSelect={(e) => emitMascotReading(e.currentTarget, false)}
+        onBlur={() => emitMascotBlur()}
         onPaste={handlePaste}
         placeholder={
           placeholder ??

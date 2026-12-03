@@ -10,6 +10,7 @@ import type {
   AdminUserRow,
   AgentDefinition,
   FeatureFlagItem,
+  ModelRoutingPayload,
   ProvidersPayload,
   User,
 } from "../types";
@@ -50,6 +51,8 @@ export function AdminDashboardView({
   const [userNotice, setUserNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [featureBusyKey, setFeatureBusyKey] = useState<string | null>(null);
   const [featureNotice, setFeatureNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [routingBusyKey, setRoutingBusyKey] = useState<string | null>(null);
+  const [routingNotice, setRoutingNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const { data: overview, mutate: refreshOverview } = useSWR<AdminOverview>(
     "/api/admin/overview",
@@ -57,6 +60,10 @@ export function AdminDashboardView({
   );
   const { data: users, mutate: refreshUsers } = useSWR<AdminUserRow[]>(
     tab === "users" || tab === "approvals" ? "/api/admin/users" : null,
+    apiGet,
+  );
+  const { data: routing, mutate: refreshRouting } = useSWR<ModelRoutingPayload>(
+    tab === "models" ? "/api/admin/model-routing" : null,
     apiGet,
   );
 
@@ -130,6 +137,30 @@ export function AdminDashboardView({
       });
     } finally {
       setFeatureBusyKey(null);
+    }
+  }
+
+  async function updateRoute(slotKey: string, slotLabel: string, nextModel: string) {
+    setRoutingBusyKey(slotKey);
+    setRoutingNotice(null);
+    try {
+      const updated = await apiRequest<ModelRoutingPayload>("PATCH", "/api/admin/model-routing", {
+        routes: { [slotKey]: nextModel },
+      });
+      await refreshRouting(updated, false);
+      setRoutingNotice({
+        ok: true,
+        text: nextModel
+          ? `${slotLabel} now routes automatically to ${nextModel}.`
+          : `${slotLabel} reset to use the platform default model.`,
+      });
+    } catch (err) {
+      setRoutingNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed to update model routing",
+      });
+    } finally {
+      setRoutingBusyKey(null);
     }
   }
 
@@ -590,20 +621,122 @@ export function AdminDashboardView({
           ) : null}
 
           {tab === "models" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: "var(--ink-deep)" }}>
                   Models &amp; Providers
                 </h2>
                 <p style={{ margin: "2px 0 0", fontSize: 13, color: "var(--steel)" }}>
-                  Enable or disable model providers and individual models available across Optimus.
+                  Configure automatic task routing (PDF, Infographics, Vision, Code) and enable or disable model providers across Optimus.
                 </p>
               </div>
+
+              {/* Smart Task & Document Model Routing (Admin-managed, hidden from end-user chat UI) */}
+              <div
+                style={{
+                  border: "1px solid rgba(0, 0, 201, 0.16)",
+                  background: "linear-gradient(180deg, rgba(0, 0, 201, 0.03) 0%, var(--surface-soft) 100%)",
+                  borderRadius: "var(--r-lg)",
+                  padding: "16px 18px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div>
+                    <strong style={{ display: "block", fontSize: 14, color: "var(--ink-deep)" }}>
+                      Automatic Task &amp; Document Model Routing
+                    </strong>
+                    <span style={{ fontSize: 12, color: "var(--steel)" }}>
+                      Prime automatically routes PDF uploads, animated dashboards, screenshots, and code tasks to the assigned model below (falling back safely to Platform Default if a provider is disabled).
+                    </span>
+                  </div>
+                  <span className="pill pill-pfizer mono" style={{ fontSize: 11, padding: "2px 9px" }}>
+                    Default: {providers?.default_model || routing?.default_model || "auto"}
+                  </span>
+                </div>
+
+                {routingNotice ? (
+                  <div
+                    className={`pill ${routingNotice.ok ? "pill-success" : "pill-coral"}`}
+                    style={{ borderRadius: "var(--r-md)", padding: "8px 12px", whiteSpace: "normal" }}
+                  >
+                    {routingNotice.text}
+                  </div>
+                ) : null}
+
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: 12 }}>
+                  {(routing?.slots ?? []).map((slot) => {
+                    const busy = routingBusyKey === slot.key;
+                    const available = providers?.available_models ?? [];
+                    const hasSelectedInList = !slot.model || available.some((m) => m.ref === slot.model);
+                    return (
+                      <div
+                        key={slot.key}
+                        style={{
+                          background: "var(--canvas)",
+                          border: `1px solid ${slot.model ? "rgba(0, 0, 201, 0.24)" : "var(--hairline)"}`,
+                          borderRadius: "var(--r-md)",
+                          padding: "14px 16px",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 9,
+                        }}
+                      >
+                        <div>
+                          <strong style={{ display: "block", fontSize: 13.5, color: "var(--ink-deep)" }}>
+                            {slot.label}
+                          </strong>
+                          <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--steel)", lineHeight: 1.4 }}>
+                            {slot.description}
+                          </p>
+                        </div>
+
+                        <select
+                          className="input"
+                          aria-label={slot.label}
+                          value={slot.model}
+                          disabled={busy}
+                          onChange={(e) => void updateRoute(slot.key, slot.label, e.target.value)}
+                          style={{
+                            height: 36,
+                            fontSize: 12.5,
+                            padding: "0 10px",
+                            lineHeight: "34px",
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          <option value="">Auto — Platform Default</option>
+                          {!hasSelectedInList && slot.model ? (
+                            <option value={slot.model}>{slot.model} (provider disabled — fallback)</option>
+                          ) : null}
+                          {available.map((m) => (
+                            <option key={m.ref} value={m.ref}>
+                              {m.label} ({m.ref})
+                            </option>
+                          ))}
+                        </select>
+
+                        <div style={{ fontSize: 11, color: "var(--slate)", lineHeight: 1.4 }}>
+                          <strong>Recommended:</strong> {slot.recommended_cloud}
+                          <br />
+                          <span style={{ color: "var(--steel)" }}>Local: {slot.recommended_local}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               <ProviderStudioPanel
                 providers={providers}
                 onSaved={(next) => {
                   onProvidersUpdated(next);
                   void refreshOverview();
+                  void refreshRouting();
                 }}
               />
             </div>

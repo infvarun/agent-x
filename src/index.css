@@ -176,13 +176,30 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 52px;
+  min-width: 52px;
+  width: auto;
   height: 52px;
   border-radius: var(--r-full);
   border: 0;
   background: transparent;
-  padding: 0;
+  padding: 0 4px;
+  overflow: visible;
   transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease;
+}
+
+.prime-mascot-stage {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  flex-shrink: 0;
+  overflow: visible;
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  filter: drop-shadow(0 3px 8px rgba(5, 0, 56, 0.14));
+}
+
+.prime-mascot-stage.is-working {
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 201, 0.18));
 }
 
 .header-mascot:hover,
@@ -939,21 +956,83 @@ dialog.modal-dialog[open]::backdrop {
   max-width: 145px;
 }
 
-/* --- Home Page --- */
+/* --- Home Page & Low-Key Ambient Gradient Grid / Traveling Arrows --- */
 .home-page {
+  position: relative;
+  overflow-x: clip;
   flex: 1;
   display: flex;
   flex-direction: column;
   padding: 36px 24px 44px;
 }
 
+.home-ambient {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  transition: opacity 420ms ease;
+}
+
+.home-ambient.is-subtle {
+  opacity: 0.36;
+}
+
+.home-ambient-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.amb-orb {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(72px);
+  will-change: transform;
+}
+
+.amb-orb-cobalt {
+  width: 520px;
+  height: 420px;
+  left: -8%;
+  top: -10%;
+  background: radial-gradient(circle, rgba(0, 0, 201, 0.085) 0%, rgba(0, 104, 209, 0.03) 55%, transparent 76%);
+}
+
+.amb-orb-teal {
+  width: 540px;
+  height: 420px;
+  right: -6%;
+  bottom: -14%;
+  background: radial-gradient(circle, rgba(15, 188, 176, 0.095) 0%, rgba(0, 104, 209, 0.025) 55%, transparent 76%);
+}
+
+.amb-orb-sky {
+  width: 380px;
+  height: 300px;
+  left: 50%;
+  top: 16%;
+  transform: translateX(-50%);
+  background: radial-gradient(circle, rgba(0, 104, 209, 0.055) 0%, transparent 72%);
+}
+
 .home-container {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 1120px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 32px;
+}
+
+.home-chat-layout,
+.home-split-shell {
+  position: relative;
+  z-index: 1;
 }
 
 .home-hero {
@@ -3872,111 +3951,407 @@ dialog.modal-dialog::backdrop {
   fill: var(--pfizer);
 }
 
-/* Copilot SDK-Style Step-by-Step Activity Timeline */
-.copilot-timeline {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(244, 247, 255, 0.92) 100%);
-  border: 1px solid rgba(0, 0, 201, 0.16);
-  border-radius: var(--r-xl);
-  overflow: hidden;
-  box-shadow: var(--shadow-sm);
+/* ==========================================================================
+   VS Code Copilot-Style Live Plan (TODO) Card & Whisper-Quiet Working Log
+   ========================================================================== */
+
+@keyframes vsc-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
-.copilot-timeline-head {
+.vsc-shimmer-text {
+  background: linear-gradient(90deg, var(--ink-deep) 0%, var(--pfizer) 45%, #0d9488 55%, var(--ink-deep) 100%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vsc-shimmer 2.4s linear infinite;
+}
+
+.vsc-chevron {
+  transition: transform 0.18s ease;
+  flex-shrink: 0;
+}
+
+.vsc-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+/* Live TODO Task Plan Card */
+.vsc-todo-card {
+  background: linear-gradient(180deg, #ffffff 0%, #f8faff 100%);
+  border: 1px solid rgba(0, 0, 201, 0.14);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.vsc-todo-card.is-complete {
+  border-color: rgba(5, 150, 105, 0.22);
+}
+
+.vsc-todo-card.is-compact {
+  border-radius: 10px;
+}
+
+.vsc-todo-head {
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 14px;
+  padding: 9px 12px;
   border: 0;
   background: transparent;
-  color: var(--pfizer);
   cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
 }
 
-.copilot-timeline-head:hover {
-  background: rgba(0, 0, 201, 0.035);
+.vsc-todo-head:hover {
+  background: rgba(0, 0, 201, 0.025);
 }
 
-.copilot-timeline-list {
-  list-style: none;
-  margin: 0;
-  padding: 4px 14px 12px;
-  border-top: 1px solid var(--hairline-soft);
+.vsc-todo-head-left {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
 }
 
-.copilot-step {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding-top: 4px;
-}
-
-.copilot-step-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 8px;
+.vsc-todo-badge-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  background: var(--pfizer-tint);
+  background: rgba(0, 0, 201, 0.08);
   color: var(--pfizer);
-  border: 1px solid rgba(0, 0, 201, 0.18);
 }
 
-.copilot-step.is-done .copilot-step-icon {
-  background: #eaf8f1;
-  color: #066e46;
-  border-color: #b2ebd3;
+.vsc-todo-badge-icon.is-done {
+  background: #e6f7ef;
+  color: #059669;
 }
 
-.copilot-step.is-pending .copilot-step-icon {
-  background: var(--yellow-light);
-  color: #8a6400;
-  border-color: #e6c24a;
+.vsc-todo-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--steel);
+  flex-shrink: 0;
 }
 
-.copilot-step.is-error .copilot-step-icon {
+.vsc-todo-goal {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-deep);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vsc-todo-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--steel);
+}
+
+.vsc-todo-fraction {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 201, 0.08);
+  color: var(--pfizer);
+}
+
+.vsc-todo-fraction.is-done {
+  background: #e6f7ef;
+  color: #047857;
+}
+
+.vsc-todo-track {
+  height: 2.5px;
+  width: 100%;
+  background: rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+}
+
+.vsc-todo-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0000c9 0%, #0d9488 100%);
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.vsc-todo-list {
+  list-style: none;
+  margin: 0;
+  padding: 7px 12px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vsc-todo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.vsc-todo-mark {
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.vsc-todo-row.is-done .vsc-todo-mark {
+  background: #e6f7ef;
+  color: #059669;
+}
+
+.vsc-todo-row.is-in_progress .vsc-todo-mark {
+  background: rgba(0, 0, 201, 0.1);
+  color: var(--pfizer);
+}
+
+.vsc-todo-row.is-blocked .vsc-todo-mark {
   background: var(--coral-light);
   color: var(--coral-dark);
-  border-color: #f5bcbc;
 }
 
-.copilot-step-body {
+.vsc-todo-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid #cbd5e1;
+  display: block;
+}
+
+.vsc-todo-row-body {
   min-width: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
-.copilot-step-top {
+.vsc-todo-row-text {
+  color: var(--ink-deep);
+  font-weight: 500;
+}
+
+.vsc-todo-row.is-done .vsc-todo-row-text {
+  color: var(--slate);
+}
+
+.vsc-todo-row.is-in_progress .vsc-todo-row-text {
+  color: var(--pfizer);
+  font-weight: 600;
+}
+
+.vsc-todo-row.is-blocked .vsc-todo-row-text {
+  color: var(--coral-dark);
+}
+
+.vsc-todo-row-evidence {
+  font-size: 11px;
+  color: var(--steel);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Whisper-Quiet Collapsible Working Log (VS Code Copilot Agent style) */
+.vsc-worklog {
+  border-radius: 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.vsc-worklog.is-streaming,
+.vsc-worklog.is-expanded {
+  background: rgba(248, 250, 255, 0.85);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+.vsc-worklog-head {
+  width: 100%;
   display: flex;
   align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--slate);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
-.copilot-step-agent {
-  font-size: 11px;
-  font-weight: 700;
-  padding: 1px 7px;
-  border-radius: var(--r-full);
-  background: var(--pfizer-tint);
-  color: var(--pfizer);
-}
-
-.copilot-step-label {
-  font-size: 12.5px;
-  font-weight: 600;
+.vsc-worklog-head:hover {
+  background: rgba(15, 23, 42, 0.035);
   color: var(--ink-deep);
 }
 
-.copilot-step-detail {
-  font-size: 11.5px;
+.vsc-worklog.is-expanded .vsc-worklog-head,
+.vsc-worklog.is-streaming .vsc-worklog-head {
+  padding: 7px 10px;
+}
+
+.vsc-worklog-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.vsc-worklog-status {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.vsc-worklog-status.is-live {
+  background: rgba(0, 0, 201, 0.1);
+  color: var(--pfizer);
+}
+
+.vsc-worklog-status.is-done {
+  background: #e6f7ef;
+  color: #059669;
+}
+
+.vsc-worklog-status.is-error {
+  background: var(--coral-light);
+  color: var(--coral-dark);
+}
+
+.vsc-worklog-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--slate);
+  white-space: nowrap;
+}
+
+.vsc-worklog-live-detail {
+  font-size: 11px;
+  color: var(--steel);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vsc-worklog-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--steel);
+  flex-shrink: 0;
+}
+
+.vsc-worklog-list {
+  list-style: none;
+  margin: 0 0 0 18px;
+  padding: 2px 10px 8px 14px;
+  border-left: 1.5px solid rgba(15, 23, 42, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.vsc-worklog.is-compact .vsc-worklog-list {
+  margin-left: 14px;
+  padding: 2px 8px 7px 11px;
+  max-height: 185px;
+}
+
+.vsc-worklog-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 21px;
+}
+
+.vsc-worklog-node {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--steel);
+  background: #f1f5f9;
+}
+
+.vsc-worklog-row.is-done .vsc-worklog-node {
+  color: #047857;
+  background: #eaf8f1;
+}
+
+.vsc-worklog-row.is-running .vsc-worklog-node {
+  color: var(--pfizer);
+  background: rgba(0, 0, 201, 0.1);
+}
+
+.vsc-worklog-row.is-pending .vsc-worklog-node {
+  color: #8a6400;
+  background: var(--yellow-light);
+}
+
+.vsc-worklog-row.is-error .vsc-worklog-node {
+  color: var(--coral-dark);
+  background: var(--coral-light);
+}
+
+.vsc-worklog-row-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  overflow: hidden;
+}
+
+.vsc-worklog-verb {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-deep);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.vsc-worklog-detail {
+  font-size: 11px;
   color: var(--steel);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5713,6 +6088,7 @@ dialog.modal-dialog::backdrop {
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 7fr) minmax(340px, 3fr);
+  padding-left: 78px;
   overflow: hidden;
   background: var(--canvas);
 }
@@ -5870,6 +6246,7 @@ dialog.modal-dialog::backdrop {
   .home-split-shell {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(380px, 58vh) minmax(320px, 42vh);
+    padding-left: 0;
   }
   .html-preview-pane {
     border-right: 0;

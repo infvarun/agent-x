@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -28,6 +30,7 @@ import "@xyflow/react/dist/style.css";
 import useSWR from "swr";
 import { apiGet, apiRequest, streamSSE } from "../api";
 import type {
+  AgentActivityItem,
   AgentDefinition,
   AppConfigPayload,
   CustomConnection,
@@ -39,19 +42,24 @@ import type {
   EnvMeta,
   ModelOption,
   TeamApp,
+  TodoPlanState,
   User,
   VaultSecretItem,
 } from "../types";
 import { ConnectorLibraryModal } from "../components/ConnectorLibraryModal";
 import { Icon, type Glyph } from "../components/Icons";
 import { Modal } from "../components/Modal";
+import { CopilotActivityTimeline, CopilotTodoCard } from "../components/ResultView";
 import { VaultModal } from "../components/VaultModal";
+
+const MarkdownBody = lazy(() => import("../components/MarkdownBody"));
 import {
   darkenHex,
   ENV_COLOR_PALETTE,
   nextAvailableEnvColor,
   QUICK_ENV_PRESETS,
 } from "../lib/envPalette";
+import { emitMascotBlur, emitMascotReading, setMascotWorking } from "../lib/mascotBus";
 
 type SelectedNode =
   | { kind: "servicenow" }
@@ -66,6 +74,8 @@ interface ConfigChatMsg {
   role: "user" | "assistant";
   content: string;
   tools?: { id: string; tool: string; status: "running" | "ok" | "error" }[];
+  activities?: AgentActivityItem[];
+  todo?: TodoPlanState | null;
 }
 
 interface SchemaTableInfo {
@@ -791,13 +801,22 @@ function AppConfigStudioInner({
   });
 
   // Prime Config Copilot state
+  void models;
+  void onModel;
   const [copilotInput, setCopilotInput] = useState("");
   const [copilotMessages, setCopilotMessages] = useState<ConfigChatMsg[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [streamTools, setStreamTools] = useState<{ id: string; tool: string; status: "running" | "ok" | "error" }[]>([]);
+  const [streamActivities, setStreamActivities] = useState<AgentActivityItem[]>([]);
+  const [streamTodo, setStreamTodo] = useState<TodoPlanState | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setMascotWorking("config", streaming);
+    return () => setMascotWorking("config", false);
+  }, [streaming]);
 
   // Ensure activeEnv always points to a valid environment if one exists
   const currentEnvMeta = useMemo(
@@ -1706,6 +1725,8 @@ function AppConfigStudioInner({
     setStreaming(true);
     setStreamText("");
     setStreamTools([]);
+    setStreamActivities([]);
+    setStreamTodo(null);
 
     const userMsg: ConfigChatMsg = { id: `u-${Date.now()}`, role: "user", content: trimmed };
     const historyForApi = copilotMessages.map((m) => ({ role: m.role, content: m.content }));
@@ -1714,7 +1735,10 @@ function AppConfigStudioInner({
     const controller = new AbortController();
     abortRef.current = controller;
     let finalText = "";
+    let hadError = false;
     const finalTools: { id: string; tool: string; status: "running" | "ok" | "error" }[] = [];
+    const finalActivities: AgentActivityItem[] = [];
+    let finalTodo: TodoPlanState | null = null;
 
     try {
       // Pre-sync any unsaved canvas nodes so Copilot always operates on the live topology
@@ -1732,6 +1756,16 @@ function AppConfigStudioInner({
           if (event === "token") {
             finalText += String(data.text ?? "");
             setStreamText(finalText);
+          } else if (event === "replace_text") {
+            finalText = String(data.text ?? "");
+            setStreamText(finalText);
+          } else if (event === "activity" && data.activity) {
+            const act = data.activity as AgentActivityItem;
+            finalActivities.push(act);
+            setStreamActivities([...finalActivities]);
+          } else if (event === "todo_update" && data.todo) {
+            finalTodo = data.todo as TodoPlanState;
+            setStreamTodo(finalTodo);
           } else if (event === "tool_start") {
             const entry = {
               id: String(data.id ?? ""),
@@ -1762,14 +1796,20 @@ function AppConfigStudioInner({
             void mutateVault();
           } else if (event === "connectors_updated") {
             void mutateConnectors();
+          } else if (event === "done") {
+            if (data.todo) {
+              finalTodo = data.todo as TodoPlanState;
+              setStreamTodo(finalTodo);
+            }
           } else if (event === "error") {
+            hadError = true;
             setError(String(data.message ?? "Configuration copilot failed"));
           }
           chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
         },
         controller.signal,
       );
-      if (finalText || finalTools.length) {
+      if (finalText || finalTools.length || (!hadError && finalActivities.length)) {
         setCopilotMessages((prev) => [
           ...prev,
           {
@@ -1777,6 +1817,8 @@ function AppConfigStudioInner({
             role: "assistant",
             content: finalText.trim() || "Updated your application configuration on the canvas.",
             tools: [...finalTools],
+            activities: [...finalActivities],
+            todo: finalTodo,
           },
         ]);
       }
@@ -1788,6 +1830,8 @@ function AppConfigStudioInner({
       setStreaming(false);
       setStreamText("");
       setStreamTools([]);
+      setStreamActivities([]);
+      setStreamTodo(null);
       abortRef.current = null;
     }
   }
@@ -3196,7 +3240,17 @@ function AppConfigStudioInner({
 
             {copilotMessages.map((m) => (
               <div key={m.id} className={`config-chat-msg is-${m.role}`}>
-                {m.tools && m.tools.length > 0 ? (
+                {m.role === "assistant" && (m.todo || (m.activities && m.activities.length > 0)) ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 6 }}>
+                    <CopilotTodoCard todo={m.todo} streaming={false} compact />
+                    <CopilotActivityTimeline
+                      activities={m.activities ?? []}
+                      streaming={false}
+                      agentName="Prime"
+                      compact
+                    />
+                  </div>
+                ) : m.tools && m.tools.length > 0 ? (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 5 }}>
                     {m.tools.map((t) => (
                       <span
@@ -3209,28 +3263,36 @@ function AppConfigStudioInner({
                     ))}
                   </div>
                 ) : null}
-                <div style={{ whiteSpace: "pre-wrap", fontSize: 12.5, lineHeight: 1.5 }}>{m.content}</div>
+                {m.role === "assistant" ? (
+                  <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+                    <Suspense fallback={<div style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>}>
+                      <MarkdownBody content={m.content} />
+                    </Suspense>
+                  </div>
+                ) : (
+                  <div style={{ whiteSpace: "pre-wrap", fontSize: 12.5, lineHeight: 1.5 }}>{m.content}</div>
+                )}
               </div>
             ))}
 
             {streaming ? (
               <div className="config-chat-msg is-assistant">
-                {streamTools.length > 0 ? (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 5 }}>
-                    {streamTools.map((t) => (
-                      <span
-                        key={t.id}
-                        className={`pill ${t.status === "error" ? "pill-coral" : t.status === "ok" ? "pill-success" : "pill-pfizer"}`}
-                        style={{ fontSize: 10, padding: "1px 7px" }}
-                      >
-                        <Icon name={t.status === "running" ? "loader" : t.status === "error" ? "alert" : "check"} size={10} /> {t.tool}
-                      </span>
-                    ))}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 6 }}>
+                  <CopilotTodoCard todo={streamTodo} streaming compact />
+                  <CopilotActivityTimeline
+                    activities={streamActivities}
+                    streaming
+                    agentName="Prime"
+                    compact
+                  />
+                </div>
+                {streamText ? (
+                  <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+                    <Suspense fallback={<div style={{ whiteSpace: "pre-wrap" }}>{streamText}</div>}>
+                      <MarkdownBody content={streamText} />
+                    </Suspense>
                   </div>
                 ) : null}
-                <div style={{ whiteSpace: "pre-wrap", fontSize: 12.5, lineHeight: 1.5 }}>
-                  {streamText || "Configuring canvas…"}
-                </div>
               </div>
             ) : null}
             <div ref={chatEndRef} />
@@ -3249,7 +3311,14 @@ function AppConfigStudioInner({
             className="config-copilot-input"
             rows={2}
             value={copilotInput}
-            onChange={(e) => setCopilotInput(e.target.value)}
+            onChange={(e) => {
+              setCopilotInput(e.target.value);
+              emitMascotReading(e.currentTarget, true);
+            }}
+            onFocus={(e) => emitMascotReading(e.currentTarget, false)}
+            onKeyUp={(e) => emitMascotReading(e.currentTarget, false)}
+            onClick={(e) => emitMascotReading(e.currentTarget, false)}
+            onBlur={() => emitMascotBlur()}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
@@ -3259,18 +3328,9 @@ function AppConfigStudioInner({
             placeholder={`Ask Prime to add DBs, NAS, Custom Connectors, Skills, or Agents (${resolvedEnvName || "create env first"})…`}
           />
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-            <select
-              className="select"
-              style={{ height: 26, fontSize: 11, padding: "0 8px", maxWidth: 185 }}
-              value={model}
-              onChange={(e) => onModel(e.target.value)}
-            >
-              {models.map((m) => (
-                <option key={m.ref} value={m.ref}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
+            <span className="pill pill-pfizer" style={{ fontSize: 11, padding: "2px 9px" }}>
+              ★ Prime · Agent
+            </span>
             {streaming ? (
               <button
                 type="button"

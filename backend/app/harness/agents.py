@@ -78,6 +78,10 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "list_session_files",
             "generate_html_dashboard",
             "update_html_dashboard",
+            "init_task_plan",
+            "update_todo_step",
+            "update_session_context",
+            "read_session_memory",
             "get_app_runbook",
             "get_team_directory",
             "run_python_script",
@@ -242,15 +246,22 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "browser_open",
             "browser_click",
             "browser_type",
+            "browser_scroll",
+            "browser_query",
             "browser_screenshot",
             "browser_extract",
             "browser_close",
+            "init_task_plan",
+            "update_todo_step",
+            "update_session_context",
+            "read_session_memory",
             "write_session_file",
         ],
         "skills": ["browser-ui-verification", "enterprise-formatting"],
         "system_prompt": (
-            "You are the Browser Agent. Use Playwright browser tools to open target URLs, verify visual rendering, "
-            "inspect console errors and failed HTTP requests, and report concrete findings concisely without emojis."
+            "You are the Browser Agent. Drive live browser navigation autonomously: open URLs, use `browser_query` to find matching links (href) and live prices, "
+            "click buttons/links, scroll for lazy-loaded items, follow category/product URLs, save findings into `context.md` and `TODO.md`, "
+            "and never tell the user to check manually when you can inspect the site yourself."
         ),
     },
     {
@@ -345,6 +356,8 @@ def clean_enterprise_markdown(text: str) -> str:
         if not in_fence:
             line = re.sub(r"^(#{1,6}\s+)\s+", r"\1", line)
             line = re.sub(r"^([-*]\s+)\s+", r"\1", line)
+            line = re.sub(r"\*\*\s+([^*\n]+?)\*\*", r"**\1**", line)
+            line = re.sub(r"<br\s*/?>", " · ", line, flags=re.IGNORECASE)
         out.append(line)
     return "\n".join(out).strip()
 

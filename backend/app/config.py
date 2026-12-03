@@ -44,7 +44,10 @@ class Settings(BaseSettings):
     harness_engine: str = "copilot-sdk"  # "copilot-sdk" (official github-copilot-sdk BYOK) | "direct"
     copilot_cli_log_level: str = "warning"
     llm_timeout_seconds: float = 180
-    agent_max_steps: int = 8
+    agent_max_steps: int = 12
+    agent_max_continuation_rounds: int = 6
+    session_workspace_ttl_hours: int = 48  # Auto-cleanup temporary session folders every 2 days
+    session_cleanup_interval_hours: int = 6
 
     # --- Integrations ---------------------------------------------------------
     # "mock" serves deterministic sample data through the same connector interface

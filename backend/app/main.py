@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -9,6 +10,7 @@ from sqlmodel import Session
 from .config import get_settings
 from .db import engine, init_db
 from .harness.copilot_sdk_runtime import ensure_copilot_client, get_copilot_sdk_status, stop_copilot_client
+from .harness.session_cleanup import session_cleanup_loop
 from .integrations.registry import get_itsm, get_observability
 from .routers import admin, agents, apps, auth, chat, connectors, providers, skills, teams, vault
 from .seed import seed
@@ -23,14 +25,23 @@ async def lifespan(_: FastAPI):
         seed(session)
     # Warm up official github-copilot-sdk CLI runtime unless disabled or running under pytest
     settings = get_settings()
-    if settings.harness_engine == "copilot-sdk" and not os.environ.get("PYTEST_CURRENT_TEST"):
-        try:
-            await ensure_copilot_client()
-        except Exception as exc:
-            logger.warning("Copilot SDK warm-start skipped (will retry on first turn): %s", exc)
+    cleanup_task: asyncio.Task[None] | None = None
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        cleanup_task = asyncio.create_task(session_cleanup_loop())
+        if settings.harness_engine == "copilot-sdk":
+            try:
+                await ensure_copilot_client()
+            except Exception as exc:
+                logger.warning("Copilot SDK warm-start skipped (will retry on first turn): %s", exc)
     try:
         yield
     finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            try:
+                await cleanup_task
+            except asyncio.CancelledError:
+                pass
         await stop_copilot_client()
 
 

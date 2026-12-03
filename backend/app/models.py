@@ -121,6 +121,8 @@ class Conversation(SQLModel, table=True):
     pinned: bool = False
     # Tool names granted "Allow for Session" by the user in this conversation
     session_permissions: list[str] = Field(default_factory=list, sa_column=Column(JSON))
+    # Unique per-user temporary server folder under workspace_files/ (cleaned every 48h)
+    workspace_folder: str = ""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 

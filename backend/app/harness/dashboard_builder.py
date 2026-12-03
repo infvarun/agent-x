@@ -12,13 +12,18 @@ from __future__ import annotations
 import csv
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import openpyxl
+from pypdf import PdfReader
+
+from .gsap_vendor import gsap_inline_tag
 
 VALID_CHARTS = ("bar", "line", "area", "donut")
 VALID_THEMES = ("light", "dark", "midnight")
+VALID_STYLES = ("executive", "infographic")
 
 
 def _try_float(val: Any) -> float | None:
@@ -35,10 +40,239 @@ def _try_float(val: Any) -> float | None:
         return None
 
 
-def _load_tabular_rows(path: Path, max_rows: int = 1200) -> tuple[list[str], list[dict[str, Any]]]:
+def _normalize_escaped_newlines(text: str) -> str:
+    """Recover single-line CSV/text where a compact model double-escaped newlines as literal \\n."""
+    if not text:
+        return text
+    stripped = text.strip()
+    if "\n" not in stripped and stripped.count("\\n") >= 2:
+        return text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+    return text
+
+
+_NUM_TAIL_RE = re.compile(r"^\s*(.+?)\s+([-+]?\d[\d,.]*%?(?:\s+[-+]?\d[\d,.]*%?){1,6})\s*$")
+_PURE_NUMS_RE = re.compile(r"^\s*([-+]?\d[\d,.]*%?(?:\s+[-+]?\d[\d,.]*%?){1,10})\s*$")
+_KV_RE = re.compile(r"([A-Za-z][A-Za-z0-9 /()%_-]{1,38}?)\s*:\s*(.*?)(?=(?:\s+[A-Z][A-Za-z0-9 /()%_-]{1,36}?\s*:)|$)")
+
+
+def _parse_pdf_report(path: Path, max_rows: int = 1200) -> tuple[list[str], list[dict[str, Any]], dict[str, Any]]:
+    """Extract structured metadata, KPI summary sections, and tabular rows from any PDF report."""
+    reader = PdfReader(str(path))
+    raw_lines: list[str] = []
+    for page in reader.pages[:25]:
+        txt = page.extract_text() or ""
+        for ln in txt.splitlines():
+            clean = ln.strip()
+            if clean:
+                raw_lines.append(clean)
+
+    if not raw_lines:
+        raise ValueError(f"PDF '{path.name}' does not contain selectable text to visualize.")
+
+    meta_items: list[dict[str, str]] = []
+    meta_seen: set[str] = set()
+    sections: list[dict[str, Any]] = []
+    current_section: str = "Report Overview"
+    detected_title = ""
+
+    # 1. Extract metadata key-value pairs and horizontal metric blocks
+    i = 0
+    while i < len(raw_lines):
+        ln = raw_lines[i]
+        low = ln.lower()
+
+        # Skip page footers
+        if re.match(r"^page\s+\d+\s+of\s+\d+$", low):
+            i += 1
+            continue
+
+        # Capture report title candidates
+        if not detected_title and any(w in low for w in ("summary report", "report", "dashboard", "scorecard", "metrics")) and ":" not in ln and len(ln) <= 72:
+            detected_title = ln
+
+        # Detect section headers (short title-case lines with no digits/colons)
+        if (
+            ":" not in ln
+            and not any(ch.isdigit() for ch in ln)
+            and 2 <= len(ln.split()) <= 6
+            and len(ln) <= 56
+            and any(k in low for k in ("summary", "information", "inventory", "subject", "status", "metrics", "overview", "performance", "financial", "timeline", "pipeline"))
+        ):
+            current_section = ln
+            # Check if next line is a header strip followed by a pure numbers line (e.g. Subject Status Summary)
+            if i + 2 < len(raw_lines) and _PURE_NUMS_RE.match(raw_lines[i + 2]):
+                hdr_line = raw_lines[i + 1]
+                val_tokens = raw_lines[i + 2].split()
+                # Split header line into multi-word labels intelligently
+                raw_hdr_parts = re.split(r"\s{2,}", hdr_line)
+                if len(raw_hdr_parts) != len(val_tokens) or any(len(p.split()) > 4 for p in raw_hdr_parts):
+                    # Try splitting title-cased phrases to match numeric count
+                    words = hdr_line.split()
+                    if len(words) == len(val_tokens):
+                        raw_hdr_parts = words
+                    else:
+                        # Group common 2-word clinical/ops labels
+                        grouped: list[str] = []
+                        w_idx = 0
+                        two_word_starts = {"current", "screen", "break", "first", "last", "total", "average", "avg", "active", "open", "closed", "net", "gross"}
+                        while w_idx < len(words):
+                            if words[w_idx].lower() in two_word_starts and w_idx + 1 < len(words):
+                                if w_idx + 2 < len(words) and words[w_idx].lower() == "total" and words[w_idx + 2].lower() in ("damaged", "kits", "units", "items"):
+                                    grouped.append(" ".join(words[w_idx : w_idx + 3]))
+                                    w_idx += 3
+                                elif w_idx + 2 < len(words) and words[w_idx].lower() == "average" and words[w_idx + 1].lower() == "qty":
+                                    grouped.append(" ".join(words[w_idx : w_idx + 3]))
+                                    w_idx += 3
+                                else:
+                                    grouped.append(" ".join(words[w_idx : w_idx + 2]))
+                                    w_idx += 2
+                            else:
+                                grouped.append(words[w_idx])
+                                w_idx += 1
+                        raw_hdr_parts = grouped
+                items = []
+                # Align from the right if leading headers (like dates) are blank
+                offset = max(0, len(raw_hdr_parts) - len(val_tokens))
+                for idx_h, h_lbl in enumerate(raw_hdr_parts):
+                    val_str = val_tokens[idx_h - offset] if idx_h >= offset and (idx_h - offset) < len(val_tokens) else "—"
+                    num_v = _try_float(val_str)
+                    items.append({"label": h_lbl.strip(), "value": num_v if num_v is not None else val_str})
+                if items:
+                    sections.append({"title": current_section, "kind": "metrics", "items": items})
+                i += 3
+                continue
+
+        # Parse inline Key: Value pairs (handles 1 or 2 pairs on the same line, including blank values)
+        if ":" in ln and not low.startswith("time of report"):
+            norm_ln = re.sub(r"(\d)([A-Z])", r"\1  \2", ln)
+            # Split multi-column lines where a second capitalized label begins before a colon
+            segments = re.split(
+                r"\s+(?=(?:First|Last|Total|Site|Study|Current|Screen|Break|Enrollment|Investigator|Report|Protocol|Sponsor|Region)\b[^:]{0,36}:)",
+                norm_ln,
+            )
+            sec_items = []
+            for seg in segments:
+                if ":" not in seg:
+                    continue
+                k_raw, v_raw = seg.split(":", 1)
+                k = re.sub(r"\s+", " ", k_raw).strip()
+                v = re.sub(r"\s+", " ", v_raw).strip()
+                if not k or len(k) > 44:
+                    continue
+                # Attach address continuation lines
+                if k.lower().endswith("address") and i + 1 < len(raw_lines):
+                    addr_parts = [v] if v else []
+                    j = i + 1
+                    while j < min(i + 5, len(raw_lines)) and ":" not in raw_lines[j] and "summary" not in raw_lines[j].lower() and "report" not in raw_lines[j].lower():
+                        addr_parts.append(raw_lines[j])
+                        j += 1
+                    v = ", ".join(p for p in addr_parts if p)
+                num_v = _try_float(v)
+                if num_v is None and v and len(meta_items) < 8 and k.lower() not in meta_seen:
+                    meta_seen.add(k.lower())
+                    meta_items.append({"label": k, "value": v})
+                else:
+                    sec_items.append({"label": k, "value": num_v if num_v is not None else (v or "Not recorded")})
+            if sec_items:
+                existing_sec = next((s for s in sections if s["title"] == current_section and s["kind"] == "kv"), None)
+                if existing_sec:
+                    existing_sec["items"].extend(sec_items)
+                else:
+                    sections.append({"title": current_section, "kind": "kv", "items": sec_items})
+        elif low.startswith("time of report:"):
+            ts_val = re.sub(r"\s*Page\s+\d+\s+of\s+\d+.*$", "", ln.split(":", 1)[1], flags=re.I).strip()
+            if ts_val and "time of report" not in meta_seen:
+                meta_seen.add("time of report")
+                meta_items.append({"label": "Report Timestamp", "value": ts_val})
+        i += 1
+
+    # 2. Extract the richest embedded numeric table (e.g. Kit Summary: Kit Status | Discrete | Bulk | Total)
+    best_headers: list[str] = []
+    best_rows: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(raw_lines):
+        m = _NUM_TAIL_RE.match(raw_lines[idx])
+        if m:
+            num_count = len(m.group(2).split())
+            block: list[tuple[str, list[str]]] = []
+            start_idx = idx
+            while idx < len(raw_lines):
+                m2 = _NUM_TAIL_RE.match(raw_lines[idx])
+                if not m2:
+                    break
+                nums = m2.group(2).split()
+                if len(nums) != num_count:
+                    break
+                lbl = m2.group(1).strip()
+                if lbl and not _PURE_NUMS_RE.match(lbl):
+                    block.append((lbl, nums))
+                idx += 1
+
+            if len(block) >= 2 and len(block) > len(best_rows):
+                # Inspect preceding line for column headers
+                hdr_cols = [f"Metric_{k + 1}" for k in range(num_count)]
+                first_col = "Category"
+                if start_idx > 0:
+                    prev = raw_lines[start_idx - 1]
+                    prev_words = prev.split()
+                    if len(prev_words) >= num_count + 1 and ":" not in prev:
+                        hdr_cols = prev_words[-num_count:]
+                        first_col = " ".join(prev_words[:-num_count])
+                headers = [first_col, *hdr_cols]
+                rows: list[dict[str, Any]] = []
+                for lbl, nums in block[:max_rows]:
+                    row: dict[str, Any] = {first_col: lbl.title() if lbl.isupper() else lbl}
+                    for c_name, n_raw in zip(hdr_cols, nums):
+                        nv = _try_float(n_raw)
+                        row[c_name] = nv if nv is not None else n_raw
+                    rows.append(row)
+                best_headers = headers
+                best_rows = rows
+            continue
+        idx += 1
+
+    # 3. Fallback: convert extracted section metrics & KV items into structured tabular rows
+    if not best_rows:
+        best_headers = ["Section", "Metric", "Value", "Numeric_Value"]
+        for sec in sections:
+            for item in sec.get("items") or []:
+                val = item.get("value")
+                num_v = val if isinstance(val, (int, float)) else (_try_float(val) or 0.0)
+                best_rows.append({
+                    "Section": sec["title"],
+                    "Metric": str(item.get("label") or ""),
+                    "Value": str(val if val not in (None, "") else "—"),
+                    "Numeric_Value": num_v,
+                })
+        if not best_rows:
+            for item in meta_items:
+                best_rows.append({
+                    "Section": "Document Metadata",
+                    "Metric": item["label"],
+                    "Value": item["value"],
+                    "Numeric_Value": _try_float(item["value"]) or 0.0,
+                })
+        if not best_rows:
+            best_headers = ["Page", "Line", "Content"]
+            for l_idx, ln in enumerate(raw_lines[:100], start=1):
+                best_rows.append({"Page": 1, "Line": l_idx, "Content": ln})
+
+    # Clean empty sections and cap section count for clean layout
+    clean_sections = [s for s in sections if s.get("items")][:6]
+
+    pdf_context = {
+        "pages": len(reader.pages),
+        "detected_title": detected_title,
+        "meta": meta_items[:8],
+        "sections": clean_sections,
+    }
+    return best_headers, best_rows, pdf_context
+
+
+def _load_tabular_rows(path: Path, max_rows: int = 1200) -> tuple[list[str], list[dict[str, Any]], dict[str, Any] | None]:
     ext = path.suffix.lower()
     if ext == ".csv":
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        text = _normalize_escaped_newlines(path.read_text(encoding="utf-8-sig", errors="replace"))
         reader = csv.DictReader(text.splitlines())
         headers = [str(h).strip() for h in (reader.fieldnames or []) if str(h or "").strip()]
         rows: list[dict[str, Any]] = []
@@ -52,7 +286,7 @@ def _load_tabular_rows(path: Path, max_rows: int = 1200) -> tuple[list[str], lis
                 row[h] = num if num is not None else str(v or "").strip()
             if any(str(v) != "" for v in row.values()):
                 rows.append(row)
-        return headers, rows
+        return headers, rows, None
 
     if ext in (".xlsx", ".xlsm"):
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -63,7 +297,7 @@ def _load_tabular_rows(path: Path, max_rows: int = 1200) -> tuple[list[str], lis
             wb.close()
         non_empty = [r for r in raw_rows if any(c is not None and str(c).strip() != "" for c in r)]
         if not non_empty:
-            return [], []
+            return [], [], None
         headers = [str(c).strip() if c is not None else f"Column_{i + 1}" for i, c in enumerate(non_empty[0])]
         rows = []
         for r in non_empty[1 : max_rows + 1]:
@@ -73,7 +307,7 @@ def _load_tabular_rows(path: Path, max_rows: int = 1200) -> tuple[list[str], lis
                 num = _try_float(v)
                 row[h] = num if num is not None else (str(v).strip() if v is not None else "")
             rows.append(row)
-        return headers, rows
+        return headers, rows, None
 
     if ext == ".json":
         parsed = json.loads(path.read_text(encoding="utf-8", errors="replace"))
@@ -98,10 +332,13 @@ def _load_tabular_rows(path: Path, max_rows: int = 1200) -> tuple[list[str], lis
                 num = _try_float(v)
                 row[h] = num if num is not None else (json.dumps(v) if isinstance(v, (dict, list)) else str(v or ""))
             rows.append(row)
-        return headers, rows
+        return headers, rows, None
+
+    if ext == ".pdf":
+        return _parse_pdf_report(path, max_rows=max_rows)
 
     raise ValueError(
-        f"Unsupported file format '{ext}' for automated dashboard generation. Use .csv, .xlsx, or .json."
+        f"Unsupported file format '{ext}' for automated dashboard generation. Use .csv, .xlsx, .json, or .pdf."
     )
 
 
@@ -142,45 +379,84 @@ def save_dashboard_state(workdir: Path, html_filename: str, state: dict[str, Any
     sp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _theme_vars(theme: str, accent: str) -> str:
-    acc = accent if accent.startswith("#") and len(accent) in (4, 7) else "#0000c9"
-    if theme == "dark":
-        return f"""
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-soft: #1e293b;
-    --ink: #f8fafc;
-    --slate: #cbd5e1;
-    --muted: #94a3b8;
-    --line: #273549;
-    --pfizer: {acc if acc != '#0000c9' else '#4f7cff'};
-    --pfizer-soft: rgba(79, 124, 255, 0.16);
+def _dual_theme_css(accent: str) -> str:
+    """Return Optimus Pfizer Digital Light, Dark, and Midnight theme variable blocks."""
+    acc = (accent or "#0000c9").strip()
+    if not re.match(r"^#[0-9a-fA-F]{3,8}$", acc):
+        acc = "#0000c9"
+    dark_acc = acc if acc.lower() != "#0000c9" else "#4f6dff"
+    midnight_acc = acc if acc.lower() != "#0000c9" else "#38bdf8"
+    return f"""
+  :root,
+  [data-theme="light"] {{
+    --bg: #f7f8fa;
+    --surface: #ffffff;
+    --surface-soft: #fafbfc;
+    --ink-deep: #050038;
+    --ink: #141933;
+    --slate: #4c5570;
+    --muted: #66708a;
+    --line: #e0e2e8;
+    --line-strong: #c7cad5;
+    --pfizer: {acc};
+    --pfizer-bright: #0068d1;
+    --pfizer-soft: rgba(0, 0, 201, 0.08);
+    --grid-line: #e0e2e8;
+    --teal: #0fbcb0;
+    --success: #00a86b;
+    --amber: #d97706;
+    --coral: #d63636;
+    --violet: #7c3aed;
+    --sky: #0284c7;
+    --shadow-card: 0 4px 16px -4px rgba(5, 0, 56, 0.08);
+    --dock-bg: rgba(255, 255, 255, 0.92);
+  }}
+  [data-theme="dark"] {{
+    --bg: #070b18;
+    --surface: #111932;
+    --surface-soft: #172242;
+    --ink-deep: #f8fafc;
+    --ink: #e2e8f0;
+    --slate: #a8b5d1;
+    --muted: #8292b5;
+    --line: rgba(148, 163, 184, 0.18);
+    --line-strong: rgba(148, 163, 184, 0.32);
+    --pfizer: {dark_acc};
+    --pfizer-bright: #38bdf8;
+    --pfizer-soft: rgba(79, 109, 255, 0.18);
     --grid-line: rgba(148, 163, 184, 0.18);
-"""
-    if theme == "midnight":
-        return f"""
-    --bg: #070b1a;
+    --teal: #2dd4bf;
+    --success: #34d399;
+    --amber: #fbbf24;
+    --coral: #fb7185;
+    --violet: #a78bfa;
+    --sky: #38bdf8;
+    --shadow-card: 0 12px 32px -8px rgba(0, 0, 0, 0.55);
+    --dock-bg: rgba(17, 25, 50, 0.9);
+  }}
+  [data-theme="midnight"] {{
+    --bg: #050814;
     --surface: #0e1630;
     --surface-soft: #172347;
-    --ink: #f1f5ff;
+    --ink-deep: #f1f5ff;
+    --ink: #e2e8f0;
     --slate: #c7d4f4;
     --muted: #8ea2d1;
     --line: #22325f;
-    --pfizer: {acc if acc != '#0000c9' else '#38bdf8'};
+    --line-strong: #324782;
+    --pfizer: {midnight_acc};
+    --pfizer-bright: #38bdf8;
     --pfizer-soft: rgba(56, 189, 248, 0.16);
     --grid-line: rgba(142, 162, 209, 0.2);
-"""
-    return f"""
-    --bg: #f6f8fc;
-    --surface: #ffffff;
-    --surface-soft: #f1f5fb;
-    --ink: #0f172a;
-    --slate: #475569;
-    --muted: #64748b;
-    --line: #e2e8f0;
-    --pfizer: {acc};
-    --pfizer-soft: rgba(0, 0, 201, 0.08);
-    --grid-line: #e2e8f0;
+    --teal: #2dd4bf;
+    --success: #34d399;
+    --amber: #fbbf24;
+    --coral: #fb7185;
+    --violet: #a78bfa;
+    --sky: #38bdf8;
+    --shadow-card: 0 14px 36px -8px rgba(0, 0, 0, 0.65);
+    --dock-bg: rgba(14, 22, 48, 0.92);
+  }}
 """
 
 
@@ -193,6 +469,7 @@ def build_animated_html_dashboard(
     charts: list[str] | None = None,
     table_filters: bool = False,
     theme: str = "light",
+    style: str = "",
     accent_color: str = "#0000c9",
     show_kpis: bool = True,
     show_table: bool = True,
@@ -204,16 +481,29 @@ def build_animated_html_dashboard(
     workdir: Path | None = None,
     html_filename: str = "dashboard.html",
 ) -> tuple[str, dict[str, Any]]:
-    """Parse ``source_path`` and return ``(html_text, metadata_summary)``."""
-    headers, rows = _load_tabular_rows(source_path)
+    """Parse ``source_path`` (.csv, .xlsx, .json, or .pdf) and return ``(html_text, metadata_summary)``."""
+    headers, rows, pdf_context = _load_tabular_rows(source_path)
     if not headers or not rows:
         raise ValueError(f"'{source_path.name}' does not contain tabular rows to visualize.")
 
     cat_cols, num_cols = _classify_columns(headers, rows)
-    safe_title = title.strip() or f"{source_path.stem.replace('-', ' ').replace('_', ' ').title()} Dashboard"
+    clean_style = (style or "").strip().lower()
+    if clean_style not in VALID_STYLES:
+        clean_style = "infographic" if pdf_context is not None else "executive"
+
+    default_pdf_title = (pdf_context or {}).get("detected_title") or ""
+    safe_title = (
+        title.strip()
+        or default_pdf_title
+        or f"{source_path.stem.replace('-', ' ').replace('_', ' ').title()} Dashboard"
+    )
     safe_subtitle = (
         subtitle.strip()
-        or f"Interactive Executive Analytics · Generated from {source_path.name} ({len(rows)} records)"
+        or (
+            f"Interactive Animated Infographic · Extracted from {source_path.name} ({pdf_context['pages']} page{'s' if pdf_context['pages'] != 1 else ''}, {len(rows)} line items)"
+            if pdf_context is not None
+            else f"Interactive Executive Analytics · Generated from {source_path.name} ({len(rows)} records)"
+        )
     )
 
     clean_theme = theme.strip().lower() if theme else "light"
@@ -242,6 +532,7 @@ def build_animated_html_dashboard(
         "charts": clean_charts,
         "table_filters": bool(table_filters),
         "theme": clean_theme,
+        "style": clean_style,
         "accent_color": accent_color or "#0000c9",
         "show_kpis": bool(show_kpis),
         "show_table": bool(show_table),
@@ -265,6 +556,9 @@ def build_animated_html_dashboard(
             "charts": clean_charts,
             "tableFilters": bool(table_filters),
             "theme": clean_theme,
+            "style": clean_style,
+            "pdfMeta": (pdf_context or {}).get("meta", []),
+            "pdfSections": (pdf_context or {}).get("sections", []),
             "accentColor": state_record["accent_color"],
             "showKpis": bool(show_kpis),
             "showTable": bool(show_table),
@@ -277,30 +571,31 @@ def build_animated_html_dashboard(
 
     title_esc = html.escape(safe_title)
     subtitle_esc = html.escape(safe_subtitle)
-    theme_css = _theme_vars(clean_theme, state_record["accent_color"])
+    dual_theme_css = _dual_theme_css(state_record["accent_color"])
+    gsap_tags = gsap_inline_tag(include_scrolltrigger=False)
 
     doc = f"""<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="{clean_theme}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{title_esc}</title>
-<style>
-  :root {{{theme_css}
-    --teal: #0d9488;
-    --amber: #d97706;
-    --coral: #dc2626;
-    --violet: #7c3aed;
-    --sky: #0284c7;
-  }}
+<style>{dual_theme_css}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
-    background: radial-gradient(circle at top right, var(--pfizer-soft), transparent 44%), var(--bg);
+    background:
+      radial-gradient(900px 440px at 90% -6%, var(--pfizer-soft), transparent 52%),
+      radial-gradient(700px 380px at 8% 12%, rgba(15, 188, 176, 0.08), transparent 48%),
+      var(--bg);
     color: var(--ink);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
-    padding: 20px 22px 40px;
+    padding: 20px 22px 78px;
+    transition: background-color 220ms ease, color 220ms ease;
+  }}
+  h1, h2, h3, .kpi-val, .info-tile-val {{
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }}
   .wrap {{ max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 15px; }}
   @keyframes fadeUp {{
@@ -311,19 +606,57 @@ def build_animated_html_dashboard(
     from {{ stroke-dashoffset: 1600; }}
     to {{ stroke-dashoffset: 0; }}
   }}
-  .anim {{ animation: fadeUp 440ms cubic-bezier(0.22, 1, 0.36, 1) both; }}
+  .anim {{ will-change: transform, opacity; }}
   .hero {{
     background: var(--surface);
     border: 1px solid var(--line);
     border-radius: 16px;
-    padding: 16px 20px;
+    padding: 18px 22px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
     flex-wrap: wrap;
-    box-shadow: 0 8px 24px -16px rgba(15, 23, 42, 0.16);
+    position: relative;
+    overflow: hidden;
+    box-shadow: var(--shadow-card);
   }}
+  .hero:not(.is-infographic)::before {{
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3.5px;
+    background: linear-gradient(90deg, var(--pfizer), var(--pfizer-bright), var(--teal));
+  }}
+  .gsap-dock {{
+    position: fixed;
+    right: 18px;
+    bottom: 16px;
+    z-index: 45;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 999px;
+    background: var(--dock-bg);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-card);
+  }}
+  .gsap-dock button, .gsap-dock select {{
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--surface-soft);
+    color: var(--ink);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .gsap-dock button:hover, .gsap-dock select:hover {{ border-color: var(--pfizer); color: var(--pfizer); }}
+  @media print {{ .gsap-dock {{ display: none; }} }}
   .eyebrow {{
     font-size: 10.5px;
     font-weight: 700;
@@ -543,25 +876,118 @@ def build_animated_html_dashboard(
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
     display: none;
   }}
+  /* Infographic Style Enhancements */
+  @keyframes pulseGlow {{
+    0%, 100% {{ transform: scale(1); opacity: 0.45; }}
+    50% {{ transform: scale(1.12); opacity: 0.72; }}
+  }}
+  .hero.is-infographic {{
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(135deg, #0000c9 0%, #1d4ed8 54%, #0d9488 100%);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    color: #ffffff;
+    padding: 22px 24px;
+    box-shadow: 0 18px 40px -16px rgba(0, 0, 201, 0.42);
+  }}
+  .hero.is-infographic::after {{
+    content: "";
+    position: absolute;
+    right: -44px;
+    top: -54px;
+    width: 210px;
+    height: 210px;
+    border-radius: 999px;
+    background: radial-gradient(circle, rgba(255,255,255,0.28) 0%, transparent 68%);
+    pointer-events: none;
+    animation: pulseGlow 5.5s ease-in-out infinite;
+  }}
+  .hero.is-infographic .eyebrow {{ color: rgba(255, 255, 255, 0.85); }}
+  .hero.is-infographic h1 {{ color: #ffffff; font-size: 24px; }}
+  .hero.is-infographic .sub {{ color: rgba(241, 245, 255, 0.9); }}
+  .hero.is-infographic .badge {{ background: rgba(255, 255, 255, 0.18); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.28); }}
+  .hero.is-infographic .chip {{ background: rgba(255, 255, 255, 0.16); color: #ffffff; border-color: rgba(255, 255, 255, 0.34); }}
+  .hero.is-infographic .chip:hover {{ background: rgba(255, 255, 255, 0.28); color: #ffffff; }}
+  .meta-strip {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+  }}
+  .meta-chip {{
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--pfizer);
+    border-radius: 12px;
+    padding: 10px 13px;
+    box-shadow: 0 6px 18px -14px rgba(15, 23, 42, 0.16);
+    transition: transform 180ms ease, box-shadow 180ms ease;
+  }}
+  .meta-chip:hover {{ transform: translateY(-2px); box-shadow: 0 12px 24px -14px rgba(0, 0, 201, 0.25); }}
+  .meta-chip-label {{ font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }}
+  .meta-chip-val {{ margin-top: 3px; font-size: 13.5px; font-weight: 700; color: var(--ink); word-break: break-word; }}
+  .info-sections {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px;
+  }}
+  .info-card {{
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 15px 17px;
+    box-shadow: 0 8px 22px -16px rgba(15, 23, 42, 0.14);
+  }}
+  .info-card-head {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+  }}
+  .info-dot {{
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }}
+  .info-tiles {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    gap: 8px;
+  }}
+  .info-tile {{
+    background: var(--surface-soft);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 9px 10px;
+    transition: transform 160ms ease, border-color 160ms ease;
+  }}
+  .info-tile:hover {{ transform: translateY(-2px); border-color: var(--pfizer); }}
+  .info-tile-lbl {{ font-size: 10.5px; font-weight: 600; color: var(--muted); line-height: 1.25; }}
+  .info-tile-val {{ margin-top: 4px; font-size: 17px; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; }}
+  .info-tile-val.is-text {{ font-size: 12.5px; font-weight: 700; }}
   {extra_css}
 </style>
 </head>
 <body>
 <div class="tooltip-box" id="tip"></div>
 <div class="wrap">
-  <header class="hero anim">
+  <header class="hero anim{' is-infographic' if clean_style == 'infographic' else ''}">
     <div>
-      <div class="eyebrow">OPTIMUS INTERACTIVE DASHBOARD STUDIO</div>
+      <div class="eyebrow">{'OPTIMUS ANIMATED INFOGRAPHIC STUDIO' if clean_style == 'infographic' else 'OPTIMUS INTERACTIVE DASHBOARD STUDIO'}</div>
       <h1>{title_esc}</h1>
       <p class="sub" id="subtitle">{subtitle_esc}</p>
     </div>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:relative;z-index:2;">
       <span class="badge" id="rowCountBadge">0 rows</span>
+      <button type="button" class="chip" id="themeToggleBtn" aria-label="Toggle Dark and Light theme">Dark Mode</button>
       <button type="button" class="chip" id="resetBtn">Reset Filters</button>
     </div>
   </header>
 
-  <div class="controls anim" style="animation-delay:50ms">
+  <section class="meta-strip anim" id="pdfMetaStrip" style="display:none;animation-delay:40ms"></section>
+  <section class="info-sections anim" id="infographicSections" style="display:none;animation-delay:75ms"></section>
+
+  <div class="controls anim" style="animation-delay:95ms">
     <div id="filterBars" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;"></div>
     <input class="search" id="searchInput" type="search" placeholder="Search records…" aria-label="Search records" />
   </div>
@@ -588,6 +1014,17 @@ def build_animated_html_dashboard(
       </table>
     </div>
   </section>
+</div>
+
+<div class="gsap-dock" aria-label="Motion playback controls">
+  <button type="button" id="gsapReplayBtn" title="Replay entrance animations">Replay</button>
+  <button type="button" id="gsapPauseBtn" title="Pause or resume motion">Pause</button>
+  <select id="gsapSpeedSel" aria-label="Animation speed">
+    <option value="0.5">0.5x</option>
+    <option value="1" selected>1x</option>
+    <option value="1.5">1.5x</option>
+    <option value="2">2x</option>
+  </select>
 </div>
 
 <script>
@@ -1151,6 +1588,58 @@ function renderAll() {{
   renderFilteredOnly();
 }}
 
+if (DATA.pdfMeta && DATA.pdfMeta.length) {{
+  const ms = document.getElementById("pdfMetaStrip");
+  ms.style.display = "grid";
+  DATA.pdfMeta.forEach((m, idx) => {{
+    const chip = document.createElement("div");
+    chip.className = "meta-chip";
+    chip.style.borderLeftColor = PALETTE[idx % PALETTE.length];
+    chip.innerHTML = `<div class="meta-chip-label"></div><div class="meta-chip-val"></div>`;
+    chip.querySelector(".meta-chip-label").textContent = m.label;
+    chip.querySelector(".meta-chip-val").textContent = m.value;
+    ms.appendChild(chip);
+  }});
+}}
+
+if (DATA.pdfSections && DATA.pdfSections.length) {{
+  const host = document.getElementById("infographicSections");
+  host.style.display = "grid";
+  DATA.pdfSections.forEach((sec, sIdx) => {{
+    const card = document.createElement("div");
+    card.className = "info-card";
+    const accent = PALETTE[sIdx % PALETTE.length];
+    const head = document.createElement("div");
+    head.className = "info-card-head";
+    head.innerHTML = `<span class="info-dot" style="background:${{accent}}"></span><h2 class="card-title"></h2>`;
+    head.querySelector(".card-title").textContent = sec.title;
+    card.appendChild(head);
+
+    const tiles = document.createElement("div");
+    tiles.className = "info-tiles";
+    (sec.items || []).forEach(it => {{
+      const tile = document.createElement("div");
+      tile.className = "info-tile";
+      const lbl = document.createElement("div");
+      lbl.className = "info-tile-lbl";
+      lbl.textContent = it.label;
+      const val = document.createElement("div");
+      const isNum = typeof it.value === "number" && Number.isFinite(it.value);
+      val.className = "info-tile-val" + (isNum ? "" : " is-text");
+      if (isNum) {{
+        animateValue(val, it.value, it.label);
+      }} else {{
+        val.textContent = String(it.value || "—");
+      }}
+      tile.appendChild(lbl);
+      tile.appendChild(val);
+      tiles.appendChild(tile);
+    }});
+    card.appendChild(tiles);
+    host.appendChild(card);
+  }});
+}}
+
 if (DATA.insights && DATA.insights.length) {{
   const ir = document.getElementById("insightsRow");
   ir.style.display = "flex";
@@ -1179,6 +1668,75 @@ document.getElementById("clearTblFiltersBtn").addEventListener("click", () => {{
 }});
 
 renderAll();
+
+// Instant Light <-> Dark Theme Switcher (matches Optimus Pfizer Digital tokens)
+(function initThemeToggle() {{
+  const btn = document.getElementById("themeToggleBtn");
+  function syncBtn() {{
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    const isDark = cur === "dark" || cur === "midnight";
+    if (btn) btn.textContent = isDark ? "Light Mode" : "Dark Mode";
+  }}
+  function toggle() {{
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    const next = (cur === "dark" || cur === "midnight") ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    syncBtn();
+  }}
+  if (btn) btn.addEventListener("click", toggle);
+  window.addEventListener("keydown", (e) => {{
+    if (e.key && e.key.toLowerCase() === "d" && !e.metaKey && !e.ctrlKey && !["INPUT", "TEXTAREA", "SELECT"].includes((e.target || {{}}).tagName || "")) {{
+      toggle();
+    }}
+  }});
+  syncBtn();
+}})();
+</script>
+{gsap_tags}
+<script>
+// GSAP 3.12.7 Choreographed Motion Timeline + Reduced-Motion Accessibility
+let masterMotionTl = null;
+function runGsapChoreography() {{
+  if (typeof window.gsap === "undefined") return;
+  if (masterMotionTl) masterMotionTl.kill();
+  const tl = window.gsap.timeline({{ defaults: {{ ease: "power3.out", duration: 0.42 }} }});
+  tl.addLabel("intro")
+    .fromTo(".hero", {{ opacity: 0, y: 14 }}, {{ opacity: 1, y: 0, duration: 0.42, clearProps: "transform,opacity" }})
+    .fromTo(".meta-chip", {{ opacity: 0, y: 12, scale: 0.98 }}, {{ opacity: 1, y: 0, scale: 1, stagger: 0.04, clearProps: "transform,opacity" }}, "-=0.28")
+    .fromTo(".info-card", {{ opacity: 0, y: 14 }}, {{ opacity: 1, y: 0, stagger: 0.05, clearProps: "transform,opacity" }}, "-=0.28")
+    .addLabel("kpis", "-=0.25")
+    .fromTo(".kpi-card", {{ opacity: 0, y: 16, scale: 0.97 }}, {{ opacity: 1, y: 0, scale: 1, stagger: 0.05, clearProps: "transform,opacity" }}, "kpis")
+    .addLabel("charts", "-=0.24")
+    .fromTo("#chartsGrid .card", {{ opacity: 0, y: 16 }}, {{ opacity: 1, y: 0, stagger: 0.06, clearProps: "transform,opacity" }}, "charts")
+    .fromTo(".bar-fill", {{ scaleX: 0, transformOrigin: "0% 50%" }}, {{ scaleX: 1, duration: 0.56, stagger: 0.03, ease: "power3.out", clearProps: "transform" }}, "charts+=0.08")
+    .fromTo("#tableSection", {{ opacity: 0, y: 12 }}, {{ opacity: 1, y: 0, clearProps: "transform,opacity" }}, "-=0.26");
+  masterMotionTl = tl;
+  return tl;
+}}
+
+if (typeof window.gsap !== "undefined") {{
+  const mm = window.gsap.matchMedia();
+  mm.add({{ motion: "(prefers-reduced-motion: no-preference)", reduce: "(prefers-reduced-motion: reduce)" }}, (ctx) => {{
+    const tl = runGsapChoreography();
+    if (ctx.conditions.reduce && tl) tl.progress(1);
+  }});
+  const replayBtn = document.getElementById("gsapReplayBtn");
+  const pauseBtn = document.getElementById("gsapPauseBtn");
+  const speedSel = document.getElementById("gsapSpeedSel");
+  if (replayBtn) replayBtn.addEventListener("click", () => {{
+    runGsapChoreography();
+    if (masterMotionTl && speedSel) masterMotionTl.timeScale(parseFloat(speedSel.value) || 1);
+    if (pauseBtn) pauseBtn.textContent = "Pause";
+  }});
+  if (pauseBtn) pauseBtn.addEventListener("click", () => {{
+    if (!masterMotionTl) return;
+    masterMotionTl.paused(!masterMotionTl.paused());
+    pauseBtn.textContent = masterMotionTl.paused() ? "Play" : "Pause";
+  }});
+  if (speedSel) speedSel.addEventListener("change", (e) => {{
+    if (masterMotionTl) masterMotionTl.timeScale(parseFloat(e.target.value) || 1);
+  }});
+}}
 {extra_js}
 </script>
 </body>
@@ -1194,6 +1752,9 @@ renderAll();
         "charts": clean_charts,
         "table_filters": bool(table_filters),
         "theme": clean_theme,
+        "style": clean_style,
+        "pdf_pages": (pdf_context or {}).get("pages", 0),
+        "pdf_sections": len((pdf_context or {}).get("sections", [])),
     }
     return doc, meta
 
@@ -1223,10 +1784,10 @@ def update_existing_dashboard(
                         text = text.replace(find_s, rep_s, 1)
                         applied += 1
             return text, {"filename": html_filename, "applied_edits": applied}
-        # Otherwise locate the first CSV/XLSX/JSON source in the conversation folder and bootstrap state
+        # Otherwise locate the first CSV/XLSX/JSON/PDF source in the conversation folder and bootstrap state
         candidates = [
             p for p in sorted(workdir.iterdir())
-            if p.is_file() and p.suffix.lower() in (".csv", ".xlsx", ".xlsm", ".json")
+            if p.is_file() and p.suffix.lower() in (".csv", ".xlsx", ".xlsm", ".json", ".pdf")
         ]
         if not candidates:
             raise ValueError("No source dataset found to rebuild dashboard; provide `html_edits` for custom HTML.")
@@ -1238,6 +1799,7 @@ def update_existing_dashboard(
             "charts": ["bar", "donut"],
             "table_filters": False,
             "theme": "light",
+            "style": "infographic" if candidates[0].suffix.lower() == ".pdf" else "executive",
             "accent_color": "#0000c9",
             "show_kpis": True,
             "show_table": True,
@@ -1257,6 +1819,10 @@ def update_existing_dashboard(
         t = str(updates["theme"]).strip().lower()
         if t in VALID_THEMES:
             state["theme"] = t
+    if updates.get("style"):
+        st = str(updates["style"]).strip().lower()
+        if st in VALID_STYLES:
+            state["style"] = st
     if updates.get("accent_color"):
         state["accent_color"] = str(updates["accent_color"]).strip()
     if updates.get("default_metric"):
@@ -1313,6 +1879,7 @@ def update_existing_dashboard(
         charts=state["charts"],
         table_filters=state["table_filters"],
         theme=state["theme"],
+        style=state.get("style", ""),
         accent_color=state["accent_color"],
         show_kpis=state["show_kpis"],
         show_table=state["show_table"],

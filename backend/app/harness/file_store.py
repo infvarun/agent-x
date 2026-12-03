@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
 from sqlmodel import Session, col, select
 
 from ..config import BACKEND_DIR
-from ..models import SessionFile, iso_utc, utcnow
+from ..models import Conversation, SessionFile, iso_utc, utcnow
 
 WORKSPACE_ROOT = BACKEND_DIR / "workspace_files"
 MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB per generated file
+
+# Fast in-process cache mapping conversation_id -> unique per-user folder name
+_CONV_FOLDER_CACHE: dict[int, str] = {}
 
 
 def get_workspace_root() -> Path:
@@ -28,8 +32,50 @@ def sanitize_filename(raw: str) -> str:
     return name[:120]
 
 
+def ensure_session_workspace(session: Session, conversation: Conversation) -> Path:
+    """Guarantee a unique temporary per-user session folder for ``conversation``.
+
+    Format: ``u{user_id}_s{conversation_id}_{short_token}`` (backward-compatible with
+    legacy ``conv_{conversation_id}`` directories if one already exists on disk).
+    """
+    assert conversation.id is not None
+    cid = conversation.id
+    root = get_workspace_root()
+    root.mkdir(parents=True, exist_ok=True)
+
+    folder = (conversation.workspace_folder or "").strip()
+    if not folder:
+        legacy = root / f"conv_{cid}"
+        if legacy.is_dir():
+            folder = legacy.name
+        else:
+            folder = f"u{conversation.user_id}_s{cid}_{uuid.uuid4().hex[:8]}"
+        conversation.workspace_folder = folder
+        session.add(conversation)
+        session.commit()
+
+    _CONV_FOLDER_CACHE[cid] = folder
+    directory = (root / folder).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
 def conv_dir(conversation_id: int) -> Path:
     root = get_workspace_root()
+    root.mkdir(parents=True, exist_ok=True)
+
+    cached = _CONV_FOLDER_CACHE.get(conversation_id)
+    if cached:
+        directory = (root / cached).resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    # Check if a unique per-user session folder (`u*_s{id}_*`) already exists on disk
+    matches = sorted(root.glob(f"u*_s{conversation_id}_*"))
+    if matches and matches[0].is_dir():
+        _CONV_FOLDER_CACHE[conversation_id] = matches[0].name
+        return matches[0].resolve()
+
     directory = (root / f"conv_{conversation_id}").resolve()
     directory.mkdir(parents=True, exist_ok=True)
     return directory
@@ -131,6 +177,10 @@ def save_text_file(
     description: str = "",
     source: str = "agent",
 ) -> dict[str, Any]:
+    if filename.strip().lower().endswith((".html", ".htm")):
+        from .gsap_vendor import inline_gsap_in_html
+
+        content = inline_gsap_in_html(content)
     raw_bytes = content.encode("utf-8")
     if len(raw_bytes) > MAX_FILE_BYTES:
         raise ValueError(f"File exceeds {MAX_FILE_BYTES // (1024 * 1024)} MB limit")

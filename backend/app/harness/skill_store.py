@@ -33,6 +33,7 @@ from pypdf import PdfReader
 from sqlmodel import Session, col, select
 
 from ..models import SkillFile, SkillPackage, User, iso_utc, utcnow
+from .gsap_skill_pack import build_gsap_motion_studio_default
 from .providers import ProviderError, get_provider_registry
 
 SKILLS_ROOT = Path(__file__).resolve().parents[2] / "skills_store"
@@ -206,22 +207,63 @@ async def _ai_distill_skill(
     )
 
     try:
-        chunks: list[str] = []
+        from ..config import get_settings
+        from .copilot_sdk_runtime import _ollama_reasoning_effort, _strip_think_tags, ensure_copilot_client
+        from .file_store import get_workspace_root
+        from .providers import ProviderRegistry
 
-        async def _collect() -> str:
-            async for ev in registry.stream_chat(
-                chosen_model,
-                [
-                    {"role": "system", "content": "Return strict JSON only. No emojis. No prose outside JSON."},
-                    {"role": "user", "content": prompt},
-                ],
-                tools=None,
-            ):
-                if ev["type"] == "token":
-                    chunks.append(ev["text"])
-            return "".join(chunks).strip()
+        is_mocked_stream = (
+            "stream_chat" in registry.__dict__
+            or type(registry).stream_chat is not ProviderRegistry.stream_chat
+        )
+        if get_settings().harness_engine == "copilot-sdk" and not is_mocked_stream:
+            import uuid
 
-        raw_out = await asyncio.wait_for(_collect(), timeout=22.0)
+            byok = registry.build_copilot_byok_config(chosen_model)
+            client = await ensure_copilot_client()
+            tmp_dir = (get_workspace_root() / f"skill_gen_{slug}_{uuid.uuid4().hex[:8]}").resolve()
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_dir / "context.md").write_text(
+                f"# Skill Generation Context ({slug})\n\n- Display Name: {display_name}\n- Sources: {len(sources)}\n",
+                encoding="utf-8",
+            )
+            sdk_sess = await client.create_session(
+                model=byok["model_id"],
+                provider=byok["provider_config"],  # type: ignore[arg-type]
+                tools=[],
+                available_tools=[],
+                working_directory=str(tmp_dir),
+                enable_skills=False,
+                system_message={"mode": "replace", "content": "Return strict JSON only. No emojis. No prose outside JSON."},
+                reasoning_effort=_ollama_reasoning_effort(byok),
+                streaming=False,
+            )
+            try:
+                reply = await sdk_sess.send_and_wait(prompt, timeout=30.0)
+                raw_out = _strip_think_tags(str(getattr(getattr(reply, "data", None), "content", "") or "")).strip()
+            finally:
+                try:
+                    await sdk_sess.disconnect()
+                except Exception:
+                    pass
+        else:
+            chunks: list[str] = []
+
+            async def _collect() -> str:
+                async for ev in registry.stream_chat(
+                    chosen_model,
+                    [
+                        {"role": "system", "content": "Return strict JSON only. No emojis. No prose outside JSON."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    tools=None,
+                ):
+                    if ev["type"] == "token":
+                        chunks.append(ev["text"])
+                return "".join(chunks).strip()
+
+            raw_out = await asyncio.wait_for(_collect(), timeout=22.0)
+
         # Strip optional ```json fences
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out.strip(), flags=re.IGNORECASE)
         start = cleaned.find("{")
@@ -1134,6 +1176,7 @@ def seed_default_skill_packages(session: Session) -> None:
                 ),
             },
         },
+        build_gsap_motion_studio_default(),
     ]
 
     for item in defaults:
@@ -1155,13 +1198,13 @@ def seed_default_skill_packages(session: Session) -> None:
             source_label=item["source_summary"],
             scope=item["scope"],
             target_agents=item["target_agents"],
-            workflow_steps=[
+            workflow_steps=item.get("workflow_steps") or [
                 "Read `references/sop-reference.md` in full before executing tools or generating output.",
                 "Read `references/runtime.md` for runtime safety, validation, and hand-over rules.",
                 "Inspect `examples/EXAMPLES.md` and any bundled `scripts/*` as needed.",
                 "Deliver clean, emoji-free executive Markdown with structured tables and copyable blocks.",
             ],
-            boundaries=[
+            boundaries=item.get("boundaries") or [
                 "Do not run destructive commands or unapproved write operations.",
                 "Never fabricate IDs, metrics, or schema columns; ground all claims in real tool outputs.",
             ],

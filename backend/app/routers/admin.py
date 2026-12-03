@@ -18,6 +18,9 @@ from ..auth import (
 )
 from ..db import get_session
 from ..harness.features import get_feature_list, update_feature_flags
+from ..harness.model_routing import get_model_routing_payload, update_model_routing
+from ..harness.providers import get_provider_registry
+from ..harness.session_cleanup import cleanup_expired_session_folders, get_session_cleanup_status
 from ..models import (
     AgentDefinition,
     AppManager,
@@ -37,6 +40,10 @@ router = APIRouter(prefix="/api", tags=["admin"])
 
 class FeatureUpdateRequest(BaseModel):
     flags: dict[str, bool]
+
+
+class ModelRoutingUpdateRequest(BaseModel):
+    routes: dict[str, str]
 
 
 class UpdateUserRolesRequest(BaseModel):
@@ -105,6 +112,52 @@ def patch_features(
     record_audit(session, admin.id, "admin.features.update", "feature_flags", body.flags)
     session.commit()
     return updated
+
+
+@router.get("/admin/model-routing")
+def get_admin_model_routing(
+    _: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Return Admin-configurable task/capability model routing (PDF, Dashboard/Infographics, Vision, Code/SQL)."""
+    return get_model_routing_payload(session, default_model=get_provider_registry().default_model)
+
+
+@router.patch("/admin/model-routing")
+def patch_admin_model_routing(
+    body: ModelRoutingUpdateRequest,
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    updated = update_model_routing(
+        session,
+        body.routes,
+        default_model=get_provider_registry().default_model,
+    )
+    record_audit(session, admin.id, "admin.model_routing.update", "model_routing", updated["routes"])
+    session.commit()
+    return updated
+
+
+@router.get("/admin/session-cleanup")
+def admin_session_cleanup_status(_: User = Depends(require_admin)) -> dict[str, Any]:
+    """Return 48-hour temporary session workspace cleanup schedule and disk stats."""
+    return get_session_cleanup_status()
+
+
+@router.post("/admin/session-cleanup/run")
+def admin_run_session_cleanup(
+    dry_run: bool = Query(default=False),
+    ttl_hours: float | None = Query(default=None),
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Trigger an immediate cleanup pass of expired per-user temporary session folders."""
+    res = cleanup_expired_session_folders(ttl_hours=ttl_hours, dry_run=dry_run)
+    if not dry_run:
+        record_audit(session, admin.id, "admin.session_cleanup.run", "workspace_files", res)
+        session.commit()
+    return res
 
 
 @router.get("/admin/overview")

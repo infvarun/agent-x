@@ -25,8 +25,9 @@ ALTER TABLE IF EXISTS public.teammember ADD COLUMN IF NOT EXISTS approval_status
 ALTER TABLE IF EXISTS public.teamapplication ADD COLUMN IF NOT EXISTS approval_status VARCHAR NOT NULL DEFAULT 'approved';
 ALTER TABLE IF EXISTS public.teamapplication ADD COLUMN IF NOT EXISTS requested_by_user_id INTEGER;
 
--- Conversation per-session auto-allow permissions
+-- Conversation per-session auto-allow permissions & unique temporary session workspace folder
 ALTER TABLE IF EXISTS public.conversation ADD COLUMN IF NOT EXISTS session_permissions JSON NOT NULL DEFAULT '[]'::json;
+ALTER TABLE IF EXISTS public.conversation ADD COLUMN IF NOT EXISTS workspace_folder VARCHAR NOT NULL DEFAULT '';
 
 -- ModelProvider BYOK wire API & Azure version columns
 ALTER TABLE IF EXISTS public.modelprovider ADD COLUMN IF NOT EXISTS wire_api VARCHAR NOT NULL DEFAULT 'completions';

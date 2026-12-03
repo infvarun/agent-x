@@ -495,12 +495,27 @@ export interface SkillPackageDetail extends SkillPackageSummary {
 
 export interface AgentActivityItem {
   id: string;
-  kind: string;
+  kind?: string;
+  phase?: string;
   icon: string;
   agent: string;
   label: string;
   detail?: string;
   status: "running" | "done" | "pending" | "error";
+}
+
+export interface TodoStepItem {
+  step: number;
+  status: "pending" | "in_progress" | "done" | "blocked";
+  text: string;
+}
+
+export interface TodoPlanState {
+  goal: string;
+  total: number;
+  completed: number;
+  remaining: number;
+  steps: TodoStepItem[];
 }
 
 export interface DqlResultData {
@@ -597,6 +612,7 @@ export interface ChatMessage {
     artifacts?: Artifact[];
     tool_trace?: ToolTraceItem[];
     activities?: AgentActivityItem[];
+    todo?: TodoPlanState | null;
     artifact?: Artifact;
     approved_by?: string;
   };
@@ -723,4 +739,19 @@ export interface AdminOverview {
   enabled_providers: number;
   total_skills: number;
   features: FeatureFlagItem[];
+}
+
+export interface ModelRoutingSlot {
+  key: "pdf_model" | "dashboard_model" | "vision_model" | "code_model" | string;
+  label: string;
+  description: string;
+  recommended_cloud: string;
+  recommended_local: string;
+  model: string;
+}
+
+export interface ModelRoutingPayload {
+  default_model: string;
+  routes: Record<string, string>;
+  slots: ModelRoutingSlot[];
 }

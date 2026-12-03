@@ -18,6 +18,7 @@ import type {
   PendingAction,
   Team,
   TeamApp,
+  TodoPlanState,
   ToolTraceItem,
   User,
   WorkspaceSnapshot,
@@ -26,6 +27,7 @@ import { Composer } from "../components/Composer";
 import { Icon } from "../components/Icons";
 import { ResultView, UserAttachmentsStrip, type ActiveTurnView } from "../components/ResultView";
 import { TelemetryChart } from "../components/TelemetryChart";
+import { setMascotWorking } from "../lib/mascotBus";
 
 const MarkdownBody = lazy(() => import("../components/MarkdownBody"));
 
@@ -107,6 +109,7 @@ export function WorkspaceView({
   const [streamText, setStreamText] = useState("");
   const [liveTools, setLiveTools] = useState<ToolTraceItem[]>([]);
   const [liveActivities, setLiveActivities] = useState<AgentActivityItem[]>([]);
+  const [liveTodo, setLiveTodo] = useState<TodoPlanState | null>(null);
   const [liveArtifacts, setLiveArtifacts] = useState<Artifact[]>([]);
   const [liveActions, setLiveActions] = useState<PendingAction[]>([]);
   const [liveSessionPerms, setLiveSessionPerms] = useState<string[]>([]);
@@ -163,6 +166,7 @@ export function WorkspaceView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
     setLiveActions([]);
     setLiveSessionPerms([]);
@@ -180,10 +184,14 @@ export function WorkspaceView({
     }
   }, [panelTab, detail?.messages.length, streamText, liveTools.length, liveActivities.length, liveActions.length]);
 
+  useEffect(() => {
+    setMascotWorking("workspace", streaming);
+    return () => setMascotWorking("workspace", false);
+  }, [streaming]);
+
   const allIncidents = snap?.incidents ?? [];
   const selectedIncident: Incident | null =
     selectedIncidentNumber ? allIncidents.find((i) => i.number === selectedIncidentNumber) ?? null : null;
-  const openIncidents = allIncidents.filter((i) => i.state !== "Resolved" && i.state !== "Closed");
   const openProblems = (snap?.dynatrace.problems ?? []).filter((p) => p.status === "OPEN");
 
   const filteredIncidents = allIncidents.filter((inc) => {
@@ -206,6 +214,7 @@ export function WorkspaceView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
     setLiveActions([]);
     setLiveSessionPerms([]);
@@ -236,6 +245,8 @@ export function WorkspaceView({
       setStreamText(String(data.text ?? ""));
     } else if (event === "activity" && data.activity) {
       setLiveActivities((prev) => [...prev, data.activity as AgentActivityItem]);
+    } else if (event === "todo_update" && data.todo) {
+      setLiveTodo(data.todo as TodoPlanState);
     } else if (event === "tool_start") {
       setLiveTools((prev) => [
         ...prev,
@@ -314,6 +325,7 @@ export function WorkspaceView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
     setLiveActions([]);
 
@@ -372,6 +384,7 @@ export function WorkspaceView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
 
     const controller = new AbortController();
@@ -454,6 +467,7 @@ export function WorkspaceView({
       ],
       toolTrace: liveTools,
       activities: liveActivities,
+      todo: liveTodo,
       sessionPermissions,
       artifacts: liveArtifacts,
       actions: liveActions.length ? liveActions : (detail?.actions ?? []).filter((a) => a.status === "pending"),
@@ -486,6 +500,7 @@ export function WorkspaceView({
       diagram: meta.diagram ?? [meta.agent ?? "Prime", meta.mode ?? mode, meta.file ?? "Formatted Output"],
       toolTrace: meta.tool_trace ?? [],
       activities: meta.activities ?? [],
+      todo: meta.todo ?? null,
       sessionPermissions,
       artifacts: meta.artifacts ?? [],
       actions: chosen.actions,
@@ -605,50 +620,6 @@ export function WorkspaceView({
               </div>
             </div>
 
-            {/* KPI Strip */}
-            <div className="kpi-strip">
-              <button
-                type="button"
-                className={`kpi-card ${openIncidents.some((i) => i.priority.startsWith("1") || i.priority.startsWith("2")) ? "kpi-coral" : "kpi-pfizer"}`}
-                style={{ textAlign: "left" }}
-                onClick={() => setBoardTab("Incidents")}
-              >
-                <small>Open Incidents</small>
-                <strong>{openIncidents.length}</strong>
-                <span>{allIncidents.length} matching filters</span>
-              </button>
-              <button
-                type="button"
-                className={`kpi-card ${openProblems.length ? "kpi-yellow" : "kpi-teal"}`}
-                style={{ textAlign: "left" }}
-                onClick={() => setBoardTab("Dynatrace")}
-              >
-                <small>Dynatrace Problems</small>
-                <strong>{openProblems.length}</strong>
-                <span>{snap?.dynatrace.entity?.entityId || "No entity linked"}</span>
-              </button>
-              <button
-                type="button"
-                className="kpi-card kpi-orange"
-                style={{ textAlign: "left" }}
-                onClick={() => setBoardTab("Changes")}
-              >
-                <small>Change Requests</small>
-                <strong>{snap?.changes.length ?? 0}</strong>
-                <span>ServiceNow CHGs</span>
-              </button>
-              <button
-                type="button"
-                className="kpi-card kpi-pfizer"
-                style={{ textAlign: "left" }}
-                onClick={() => setBoardTab("Requests")}
-              >
-                <small>Service Requests</small>
-                <strong>{snap?.requests.length ?? 0}</strong>
-                <span>Open RITMs</span>
-              </button>
-            </div>
-
             {/* Board Navigation Tabs */}
             <div className="pill-tabs">
               {(["Incidents", "Dynatrace", "Changes", "Requests", "Runbook"] as const).map((t) => (
@@ -663,6 +634,9 @@ export function WorkspaceView({
                   {t === "Incidents" ? <span className="tab-count">{allIncidents.length}</span> : null}
                   {t === "Dynatrace" ? <span className="tab-count">{openProblems.length}</span> : null}
                   {t === "Changes" ? <span className="tab-count">{snap?.changes.length ?? 0}</span> : null}
+                  {t === "Requests" && (snap?.requests.length ?? 0) > 0 ? (
+                    <span className="tab-count">{snap?.requests.length}</span>
+                  ) : null}
                 </button>
               ))}
             </div>

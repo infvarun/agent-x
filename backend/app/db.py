@@ -38,6 +38,7 @@ def _ensure_schema_columns() -> None:
             "session_permissions",
             "JSON NOT NULL DEFAULT '[]'" if dialect == "postgresql" else "JSON DEFAULT '[]'",
         ),
+        ("conversation", "workspace_folder", "VARCHAR NOT NULL DEFAULT ''"),
         ("modelprovider", "wire_api", "VARCHAR NOT NULL DEFAULT 'completions'"),
         ("modelprovider", "azure_api_version", "VARCHAR NOT NULL DEFAULT ''"),
         ("vaultsecret", "scope_env", "VARCHAR NOT NULL DEFAULT ''"),

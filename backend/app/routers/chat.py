@@ -7,8 +7,9 @@ from sqlmodel import Session, col, select
 
 from ..auth import get_current_user
 from ..db import engine, get_session
-from ..harness.file_store import get_session_file_path, list_session_files, save_bytes_file
+from ..harness.file_store import ensure_session_workspace, get_session_file_path, list_session_files, save_bytes_file
 from ..harness.runtime import stream_action_decision, stream_user_turn
+from ..harness.session_memory import read_session_memory
 from ..models import AuditLog, Conversation, Message, PendingAction, SessionFile, TeamApplication, TeamMember, User, iso_utc
 
 router = APIRouter(prefix="/api", tags=["chat"])
@@ -68,6 +69,7 @@ def _conv_summary(
         "title": c.title,
         "pinned": c.pinned,
         "session_permissions": list(c.session_permissions or []),
+        "workspace_folder": c.workspace_folder or "",
         "pending_actions": pending_count,
         "preview": preview,
         "message_count": message_count,
@@ -176,6 +178,7 @@ def create_conversation(
     session.add(conv)
     session.commit()
     session.refresh(conv)
+    ensure_session_workspace(session, conv)
     return _conv_summary(conv)
 
 
@@ -188,15 +191,33 @@ def get_conversation(
     conv = session.get(Conversation, conversation_id)
     if not conv or conv.user_id != user.id:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_session_workspace(session, conv)
     msgs = session.exec(
         select(Message).where(Message.conversation_id == conv.id).order_by(col(Message.id))
     ).all()
     actions = session.exec(
         select(PendingAction).where(PendingAction.conversation_id == conv.id).order_by(col(PendingAction.id))
     ).all()
+    msg_views = [_message_view(m) for m in msgs]
+    mem = read_session_memory(conv.id)
+    if mem.get("has_todo"):
+        todo_payload = {
+            "goal": mem.get("goal") or "",
+            "total": int(mem.get("total") or 0),
+            "completed": int(mem.get("completed") or 0),
+            "remaining": int(mem.get("remaining") or 0),
+            "steps": mem.get("steps") or [],
+        }
+        for mv in reversed(msg_views):
+            if mv["role"] == "assistant":
+                meta = dict(mv.get("meta") or {})
+                if not meta.get("todo"):
+                    meta["todo"] = todo_payload
+                    mv["meta"] = meta
+                break
     return {
         "conversation": _conv_summary(conv, sum(1 for a in actions if a.status == "pending")),
-        "messages": [_message_view(m) for m in msgs],
+        "messages": msg_views,
         "actions": [_action_view(a) for a in actions],
         "files": list_session_files(session, conv.id),
     }

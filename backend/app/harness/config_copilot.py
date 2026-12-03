@@ -13,20 +13,25 @@ Canvas, allowing Team Leads & support engineers to:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import re
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from sqlmodel import Session, select
 
 from ..auth import is_admin_user, record_audit
+from ..config import get_settings
 from ..models import AgentDefinition, CustomConnector, TeamApplication, User, VaultSecret, iso_utc, utcnow
+from .agents import clean_enterprise_markdown
 from .db_connectors import DB_ENGINE_BY_ID
 from .environments import ENV_COLOR_PALETTE, get_app_environments, pick_next_unique_color
-from .providers import ProviderError, get_provider_registry
+from .file_store import get_workspace_root
+from .providers import ProviderError, ProviderRegistry, get_provider_registry
 from .python_connectors import (
     ConnectorError,
     connector_view,
@@ -34,6 +39,14 @@ from .python_connectors import (
     list_custom_connectors,
 )
 from .runtime import sse
+from .session_memory import (
+    CONTEXT_FILE,
+    _write_memory_file_in_dir,
+    append_context_in_dir,
+    init_task_plan_in_dir,
+    read_memory_in_dir,
+    update_todo_step_in_dir,
+)
 from .vault import (
     VaultError,
     VaultPermissionError,
@@ -364,6 +377,73 @@ CONFIG_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "init_task_plan",
+            "description": (
+                "Analyze the user's configuration request, conclude the final goal, and write a step-by-step `TODO.md` "
+                "checklist + `context.md` inside this temporary session workspace. Call FIRST for any multi-step configuration."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "Clear final goal statement for this configuration task."},
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Ordered, concrete step-by-step actions to execute.",
+                    },
+                    "success_criteria": {"type": "string", "description": "How you know the canvas configuration is complete."},
+                    "notes": {"type": "string", "description": "Optional analysis notes to save in context.md."},
+                },
+                "required": ["goal", "steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_todo_step",
+            "description": "Update a step's status in `TODO.md` (`in_progress`, `done`, or `blocked`) and log verified evidence into `context.md`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "step_number": {"type": "integer", "description": "1-based step number from TODO.md."},
+                    "status": {
+                        "type": "string",
+                        "enum": ["in_progress", "done", "blocked", "pending"],
+                        "description": "New status for this step.",
+                    },
+                    "evidence": {"type": "string", "description": "Short grounded evidence of what was configured or discovered."},
+                },
+                "required": ["step_number", "status"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_session_context",
+            "description": "Append structured configuration notes, vault slugs, or discovered entities to temporary session `context.md`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "heading": {"type": "string", "description": "Short section heading."},
+                    "content": {"type": "string", "description": "Key findings or configuration details (never raw passwords)."},
+                },
+                "required": ["heading", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_session_memory",
+            "description": "Read the current `TODO.md` checklist and `context.md` working memory for this configuration session.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 
@@ -445,10 +525,55 @@ def _apply_config_tool(
     tool_name: str,
     args: dict[str, Any],
     default_env: str = "Production",
+    session_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, bool]]:
     """Apply a config copilot tool and return `(result, side_effects_flags)`."""
-    flags = {"app_changed": False, "vault_changed": False, "connectors_changed": False}
+    flags = {
+        "app_changed": False,
+        "vault_changed": False,
+        "connectors_changed": False,
+        "todo_changed": False,
+    }
     user_is_admin = is_admin_user(user)
+
+    # Session memory & planning tools (`TODO.md` + `context.md` in temporary user folder)
+    if tool_name in ("init_task_plan", "update_todo_step", "update_session_context", "read_session_memory"):
+        wdir = session_dir or (get_workspace_root() / f"u{user.id}_cfg{app.id}_ephemeral").resolve()
+        wdir.mkdir(parents=True, exist_ok=True)
+        if tool_name == "init_task_plan":
+            raw_steps = args.get("steps")
+            steps = [str(s) for s in raw_steps] if isinstance(raw_steps, list) else []
+            res = init_task_plan_in_dir(
+                wdir,
+                goal=str(args.get("goal") or ""),
+                steps=steps,
+                success_criteria=str(args.get("success_criteria") or ""),
+                notes=str(args.get("notes") or ""),
+            )
+            flags["todo_changed"] = True
+            return res, flags
+        if tool_name == "update_todo_step":
+            try:
+                step_num = int(args.get("step_number") or 0)
+            except (TypeError, ValueError):
+                return {"error": "step_number must be an integer."}, flags
+            res = update_todo_step_in_dir(
+                wdir,
+                step_number=step_num,
+                status=str(args.get("status") or "done"),
+                evidence=str(args.get("evidence") or ""),
+            )
+            if "error" not in res:
+                flags["todo_changed"] = True
+            return res, flags
+        if tool_name == "update_session_context":
+            res = append_context_in_dir(
+                wdir,
+                heading=str(args.get("heading") or "Note"),
+                content=str(args.get("content") or ""),
+            )
+            return res, flags
+        return read_memory_in_dir(wdir), flags
 
     # Read-only discovery tools
     if tool_name == "list_vault_secrets":
@@ -876,6 +1001,59 @@ def _apply_config_tool(
     return summary, flags
 
 
+def _todo_payload_from_mem(mem: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "goal": mem.get("goal") or "",
+        "total": int(mem.get("total") or 0),
+        "completed": int(mem.get("completed") or 0),
+        "remaining": int(mem.get("remaining") or 0),
+        "steps": mem.get("steps") or [],
+    }
+
+
+def _icon_for_config_tool(tool_name: str) -> str:
+    if tool_name in ("init_task_plan", "update_todo_step", "update_session_context", "read_session_memory"):
+        return "check"
+    if tool_name in ("add_db_connection",):
+        return "database"
+    if tool_name in ("store_vault_secret", "list_vault_secrets"):
+        return "shield"
+    if tool_name in ("create_environment",):
+        return "layers"
+    if tool_name in ("add_app_skill",):
+        return "book"
+    if tool_name in ("configure_app_agents", "list_available_agents"):
+        return "star"
+    if tool_name in ("create_python_connector", "attach_reusable_connector", "list_reusable_connectors"):
+        return "code"
+    if tool_name in ("add_nas_connection",):
+        return "file"
+    return "wrench"
+
+
+def _detail_for_config_tool(tool_name: str, args: dict[str, Any]) -> str:
+    if tool_name == "init_task_plan":
+        steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+        return f"{len(steps)} steps · {str(args.get('goal') or '')[:80]}".strip(" ·")
+    if tool_name == "update_todo_step":
+        return f"Step {args.get('step_number', '?')} -> {args.get('status', 'done')} {str(args.get('evidence') or '')[:70]}".strip()
+    if tool_name == "update_session_context":
+        return str(args.get("heading") or "Session memory")[:90]
+    if tool_name == "create_environment":
+        return str(args.get("name") or "")[:90]
+    if tool_name == "add_db_connection":
+        return f"{args.get('name') or args.get('engine') or 'Database'} ({args.get('environment') or ''})".strip()
+    if tool_name == "add_nas_connection":
+        return f"{args.get('name') or args.get('protocol') or 'Storage'} ({args.get('environment') or ''})".strip()
+    if tool_name == "store_vault_secret":
+        return f"{args.get('name') or 'Credential'} ({args.get('scope') or 'app'})"
+    for k in ("name", "slug", "environment", "assignment_group", "dynatrace_entity", "connector_ref"):
+        val = args.get(k)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:90]
+    return ""
+
+
 async def stream_config_copilot(
     session: Session,
     app: TeamApplication,
@@ -887,6 +1065,50 @@ async def stream_config_copilot(
 ) -> AsyncIterator[str]:
     registry = get_provider_registry()
     resolved_model = model_ref or registry.default_model
+
+    # Unique per-user temporary session folder for this Config Copilot turn (auto-cleaned after 48h)
+    wdir = (get_workspace_root() / f"u{user.id}_cfg{app.id}_{uuid.uuid4().hex[:8]}").resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    _write_memory_file_in_dir(
+        wdir,
+        CONTEXT_FILE,
+        (
+            f"# Configuration Session Context ({wdir.name})\n\n"
+            f"- **Session Scope:** Temporary per-user server workspace (auto-cleaned after 48 hours)\n"
+            f"- **User:** {user.name}\n"
+            f"- **Application:** {app.name} ({app.number})\n"
+            f"- **Active Environment:** {environment or 'none yet'}\n"
+            f"- **Started (UTC):** {iso_utc(utcnow())}\n"
+            f"- **Request:** {prompt.strip()[:500]}\n\n"
+            "## Final Goal\n\n"
+            "_Pending task analysis — call `init_task_plan` for multi-step setups._\n\n"
+            "## Collected Evidence & Findings\n\n"
+        ),
+    )
+
+    activities: list[dict[str, Any]] = []
+
+    def emit_activity(
+        phase: str,
+        icon: str,
+        agent_name: str,
+        label: str,
+        *,
+        detail: str = "",
+        status: str = "done",
+    ) -> str:
+        item = {
+            "id": f"act-{uuid.uuid4().hex[:8]}",
+            "phase": phase,
+            "icon": icon,
+            "agent": agent_name,
+            "label": label,
+            "detail": detail,
+            "status": status,
+            "ts": iso_utc(utcnow()),
+        }
+        activities.append(item)
+        return sse("activity", {"activity": item})
 
     vault_items = list_vault_secrets(
         session,
@@ -910,23 +1132,317 @@ async def stream_config_copilot(
         f"Available Reusable Custom Connectors: {reusable_summary}\n"
         f"Available Agents (in-built & custom): {agents_summary}\n"
         f"Current configuration JSON:\n{json.dumps(app.config, indent=2)}\n\n"
-        "YOUR JOB:\n"
+        "YOUR JOB & LONG-RUNNING EXECUTION PROTOCOL:\n"
         "- Create color-coded environments (`create_environment`), add Database Connectors (`add_db_connection`), "
         "add NAS / File Share / Object Storage connectors (`add_nas_connection`), store encrypted env-scoped credentials in Vault (`store_vault_secret`), "
         "author reusable Custom Connectors (`create_python_connector`), attach existing Custom Connectors (`attach_reusable_connector`), "
         "activate/deactivate Agents (`configure_app_agents`), update ServiceNow/Dynatrace, or add Integrations, App Skills, and Custom Tools.\n"
+        "- For any multi-step configuration request (2+ changes such as creating an environment + adding connectors/credentials/integrations): "
+        "FIRST call `init_task_plan(goal=..., steps=[...], success_criteria=...)` to record `TODO.md` and `context.md`, then execute EVERY step sequentially "
+        "calling `update_todo_step(step_number=..., status='done', evidence=...)` after each step so the live checklist and ReactFlow canvas update in real time.\n"
         "- SECURITY RULE: Never store plaintext passwords in config fields. Always bind `vault_secret_slug` or pass `password` (auto-encrypted into the active environment Vault). Only Admins can create Global Vault secrets.\n"
         "- Always invoke the appropriate tool(s) immediately so the ReactFlow canvas updates live.\n"
+        "- NEVER mention model IDs, SDK names, or internal engine names in your response.\n"
         "- Keep responses concise, structured, and emoji-free."
     )
 
+    yield sse("start", {"model": resolved_model, "app_id": app.id})
+    yield emit_activity(
+        "analyze",
+        "sparkle",
+        "Prime",
+        f"Reviewing {app.name} canvas ({environment or 'environments'})",
+        status="done",
+    )
+
+    # Detect offline test monkeypatches of `registry.stream_chat`; ALL production traffic runs on official github-copilot-sdk (BYOK).
+    is_mocked_stream = (
+        "stream_chat" in registry.__dict__
+        or type(registry).stream_chat is not ProviderRegistry.stream_chat
+    )
+
+    if get_settings().harness_engine == "copilot-sdk" and not is_mocked_stream:
+        from copilot import (
+            SessionEvent,
+            SessionEventType,
+            Tool,
+            ToolInvocation,
+            ToolResult,
+        )
+        from copilot.generated.rpc import PermissionDecisionApproveOnce
+        from .copilot_sdk_runtime import _strip_think_tags, ensure_copilot_client
+
+        try:
+            byok = registry.build_copilot_byok_config(resolved_model)
+            client = await ensure_copilot_client()
+        except Exception as exc:
+            yield sse("error", {"message": f"Prime Configuration Copilot unavailable: {exc}"})
+            return
+
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        db_lock = asyncio.Lock()
+        streamed_chunks: list[str] = []
+        final_fallback = {"text": ""}
+        reasoning_announced = {"done": False}
+        sdk_error = {"text": ""}
+        idle_event = asyncio.Event()
+        activity_touch = {"ts": asyncio.get_running_loop().time()}
+
+        def push(chunk: str) -> None:
+            activity_touch["ts"] = asyncio.get_running_loop().time()
+            queue.put_nowait(chunk)
+
+        sdk_tools: list[Tool] = []
+        sdk_tool_names: list[str] = []
+        for schema in CONFIG_TOOLS:
+            fn = schema.get("function") or {}
+            tname = str(fn.get("name") or "")
+            if not tname:
+                continue
+            tdesc = str(fn.get("description") or tname)
+            tparams = fn.get("parameters") or {"type": "object", "properties": {}}
+
+            def _make_cfg_handler(_tname: str = tname):
+                async def _handler(invocation: ToolInvocation) -> ToolResult:
+                    args = invocation.arguments if isinstance(invocation.arguments, dict) else {}
+                    call_id = invocation.tool_call_id or f"call_{uuid.uuid4().hex[:8]}"
+                    safe_args = {k: ("••••" if k in ("value", "password") else v) for k, v in args.items()}
+                    push(
+                        emit_activity(
+                            "tool",
+                            _icon_for_config_tool(_tname),
+                            "Configuration Agent",
+                            f"Configuration Agent running {_tname.replace('_', ' ')}",
+                            detail=_detail_for_config_tool(_tname, safe_args),
+                            status="done",
+                        )
+                    )
+                    push(sse("tool_start", {"id": call_id, "tool": _tname, "arguments": safe_args}))
+                    async with db_lock:
+                        result, flags = _apply_config_tool(
+                            session,
+                            app,
+                            user,
+                            _tname,
+                            args,
+                            default_env=environment,
+                            session_dir=wdir,
+                        )
+                        status = "error" if "error" in result else "ok"
+                        push(sse("tool_result", {"id": call_id, "tool": _tname, "status": status, "result": result}))
+                        if flags.get("todo_changed"):
+                            mem_now = read_memory_in_dir(wdir)
+                            if mem_now["has_todo"]:
+                                push(sse("todo_update", {"todo": _todo_payload_from_mem(mem_now)}))
+                        if flags.get("app_changed"):
+                            push(sse("app_updated", {"app": _serialize_app(app)}))
+                        if flags.get("vault_changed"):
+                            push(
+                                sse(
+                                    "vault_updated",
+                                    {
+                                        "count": len(
+                                            list_vault_secrets(
+                                                session,
+                                                team_id=app.team_id,
+                                                app_id=app.id,
+                                                env=environment or None,
+                                                user_id=user.id,
+                                            )
+                                        )
+                                    },
+                                )
+                            )
+                        if flags.get("connectors_changed"):
+                            push(
+                                sse(
+                                    "connectors_updated",
+                                    {"count": len(list_custom_connectors(session, team_id=app.team_id, app_id=app.id))},
+                                )
+                            )
+                    return ToolResult(
+                        text_result_for_llm=json.dumps(result, default=str),
+                        result_type="failure" if status == "error" else "success",
+                    )
+
+                return _handler
+
+            sdk_tools.append(
+                Tool(
+                    name=tname,
+                    description=tdesc,
+                    handler=_make_cfg_handler(),
+                    parameters=tparams,
+                    skip_permission=True,
+                    defer="never",
+                )
+            )
+            sdk_tool_names.append(tname)
+
+        def on_sdk_event(ev: SessionEvent) -> None:
+            activity_touch["ts"] = asyncio.get_running_loop().time()
+            etype = ev.type
+            data = ev.data
+            if etype == SessionEventType.ASSISTANT_MESSAGE_DELTA:
+                delta = getattr(data, "delta_content", "") or ""
+                if delta:
+                    streamed_chunks.append(delta)
+                    push(sse("token", {"text": delta}))
+            elif etype == SessionEventType.ASSISTANT_MESSAGE:
+                content = getattr(data, "content", "") or ""
+                if content:
+                    final_fallback["text"] = content
+            elif etype == SessionEventType.ASSISTANT_REASONING_DELTA:
+                if not reasoning_announced["done"]:
+                    reasoning_announced["done"] = True
+                    push(emit_activity("thinking", "sparkle", "Prime", "Prime thinking...", status="done"))
+            elif etype == SessionEventType.SESSION_ERROR:
+                err_msg = str(getattr(data, "message", "") or "Configuration session error")
+                sdk_error["text"] = err_msg
+                idle_event.set()
+            elif etype == SessionEventType.SESSION_IDLE:
+                idle_event.set()
+
+        history_lines: list[str] = []
+        for h in (history or [])[-8:]:
+            role = h.get("role")
+            content = (h.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                history_lines.append(f"{role.upper()}: {content[:800]}")
+        full_system = system_prompt + (
+            ("\n\nRECENT CONFIGURATION CONVERSATION:\n" + "\n".join(history_lines))
+            if history_lines
+            else ""
+        )
+
+        copilot_session = None
+        try:
+            copilot_session = await client.create_session(
+                model=byok["model_id"],
+                provider=byok["provider_config"],  # type: ignore[arg-type]
+                streaming=True,
+                tools=sdk_tools if byok["supports_tools"] else [],
+                available_tools=sdk_tool_names if byok["supports_tools"] else [],
+                system_message={"mode": "replace", "content": full_system},
+                working_directory=str(wdir),
+                on_permission_request=lambda req, inv: PermissionDecisionApproveOnce(),
+                on_event=on_sdk_event,
+                infinite_sessions={"enabled": False},
+            )
+
+            max_rounds = 4
+            active_prompt = prompt.strip()
+            for round_idx in range(1, max_rounds + 1):
+                streamed_chunks.clear()
+                final_fallback["text"] = ""
+                sdk_error["text"] = ""
+                idle_event.clear()
+                activity_touch["ts"] = asyncio.get_running_loop().time()
+
+                async def _run_round(_p: str = active_prompt) -> None:
+                    loop = asyncio.get_running_loop()
+                    hard_deadline = loop.time() + 300.0
+                    try:
+                        await copilot_session.send(_p)
+                        while not idle_event.is_set():
+                            now = loop.time()
+                            if now >= hard_deadline:
+                                sdk_error["text"] = "Configuration session reached maximum duration."
+                                try:
+                                    await copilot_session.abort()
+                                except Exception:
+                                    pass
+                                break
+                            if (now - activity_touch["ts"]) >= 120.0:
+                                sdk_error["text"] = "Configuration session timed out waiting for response."
+                                try:
+                                    await copilot_session.abort()
+                                except Exception:
+                                    pass
+                                break
+                            try:
+                                await asyncio.wait_for(idle_event.wait(), timeout=min(5.0, hard_deadline - now))
+                            except asyncio.TimeoutError:
+                                continue
+                    except Exception as exc:
+                        sdk_error["text"] = str(exc)
+                    finally:
+                        queue.put_nowait(None)
+
+                worker = asyncio.create_task(_run_round())
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield item
+                await worker
+
+                if sdk_error["text"]:
+                    break
+
+                mem = read_memory_in_dir(wdir)
+                if round_idx < max_rounds and mem["has_todo"] and mem["remaining"] > 0:
+                    nxt = mem.get("next_step") or {}
+                    step_num = nxt.get("step", "?")
+                    step_txt = str(nxt.get("text") or "")[:90]
+                    yield emit_activity(
+                        "plan",
+                        "check",
+                        "Prime",
+                        f"Continuing TODO.md ({mem['completed']}/{mem['total']} done · Next: Step {step_num})",
+                        detail=step_txt,
+                        status="done",
+                    )
+                    if streamed_chunks:
+                        yield sse("replace_text", {"text": ""})
+                    active_prompt = (
+                        f"Continue executing the remaining configuration steps in `TODO.md` (round {round_idx + 1}/{max_rounds}):\n\n"
+                        f"{mem['todo_md']}\n"
+                        f"Execute Step {step_num} now using your configuration tools, then call "
+                        "`update_todo_step(step_number=..., status='done', evidence=...)`. "
+                        "Finish all remaining steps and then present a concise final summary."
+                    )
+                    continue
+                break
+        except Exception as exc:
+            yield sse("error", {"message": f"Prime Configuration Copilot error: {exc}"})
+            return
+        finally:
+            if copilot_session is not None:
+                try:
+                    await copilot_session.disconnect()
+                except Exception:
+                    pass
+
+        if sdk_error["text"] and not streamed_chunks and not final_fallback["text"]:
+            yield sse("error", {"message": sdk_error["text"]})
+            return
+
+        raw_text = "".join(streamed_chunks) or final_fallback["text"]
+        cleaned_text = clean_enterprise_markdown(_strip_think_tags(raw_text))
+        if cleaned_text and not streamed_chunks:
+            yield sse("token", {"text": cleaned_text})
+        elif streamed_chunks and cleaned_text != "".join(streamed_chunks):
+            yield sse("replace_text", {"text": cleaned_text})
+
+        mem_final = read_memory_in_dir(wdir)
+        yield sse(
+            "done",
+            {
+                "app": _serialize_app(app),
+                "model": resolved_model,
+                "activities": activities,
+                "todo": _todo_payload_from_mem(mem_final) if mem_final["has_todo"] else None,
+            },
+        )
+        return
+
+    # Offline pytest fallback when `registry.stream_chat` is monkeypatched
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for h in (history or [])[-8:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             messages.append({"role": h["role"], "content": h["content"]})
     messages.append({"role": "user", "content": prompt.strip()})
-
-    yield sse("start", {"model": resolved_model, "app_id": app.id})
 
     for _ in range(6):
         assistant_text = ""
@@ -943,7 +1459,16 @@ async def stream_config_copilot(
             return
 
         if not requested_calls:
-            yield sse("done", {"app": _serialize_app(app), "model": resolved_model})
+            mem_final = read_memory_in_dir(wdir)
+            yield sse(
+                "done",
+                {
+                    "app": _serialize_app(app),
+                    "model": resolved_model,
+                    "activities": activities,
+                    "todo": _todo_payload_from_mem(mem_final) if mem_final["has_todo"] else None,
+                },
+            )
             return
 
         messages.append({"role": "assistant", "content": assistant_text, "tool_calls": requested_calls})
@@ -959,10 +1484,30 @@ async def stream_config_copilot(
 
             # Never stream raw secret values back to the browser in tool_start arguments
             safe_args = {k: ("••••" if k in ("value", "password") else v) for k, v in args.items()}
+            yield emit_activity(
+                "tool",
+                _icon_for_config_tool(tool_name),
+                "Configuration Agent",
+                f"Configuration Agent running {tool_name.replace('_', ' ')}",
+                detail=_detail_for_config_tool(tool_name, safe_args),
+                status="done",
+            )
             yield sse("tool_start", {"id": call["id"], "tool": tool_name, "arguments": safe_args})
-            result, flags = _apply_config_tool(session, app, user, tool_name, args, default_env=environment)
+            result, flags = _apply_config_tool(
+                session,
+                app,
+                user,
+                tool_name,
+                args,
+                default_env=environment,
+                session_dir=wdir,
+            )
             status = "error" if "error" in result else "ok"
             yield sse("tool_result", {"id": call["id"], "tool": tool_name, "status": status, "result": result})
+            if flags.get("todo_changed"):
+                mem_now = read_memory_in_dir(wdir)
+                if mem_now["has_todo"]:
+                    yield sse("todo_update", {"todo": _todo_payload_from_mem(mem_now)})
             if flags["app_changed"]:
                 yield sse("app_updated", {"app": _serialize_app(app)})
             if flags["vault_changed"]:
@@ -989,4 +1534,13 @@ async def stream_config_copilot(
                 "content": json.dumps(result, default=str),
             })
 
-    yield sse("done", {"app": _serialize_app(app), "model": resolved_model})
+    mem_final = read_memory_in_dir(wdir)
+    yield sse(
+        "done",
+        {
+            "app": _serialize_app(app),
+            "model": resolved_model,
+            "activities": activities,
+            "todo": _todo_payload_from_mem(mem_final) if mem_final["has_todo"] else None,
+        },
+    )

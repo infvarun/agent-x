@@ -19,7 +19,7 @@ from sqlmodel import Session, col, select
 
 from ..auth import record_audit, user_has_approved_team
 from ..config import get_settings
-from ..models import AgentDefinition, Conversation, Message, PendingAction, SessionFile, Team, TeamApplication, User, utcnow
+from ..models import AgentDefinition, Conversation, Message, ModelProvider, PendingAction, SessionFile, Team, TeamApplication, User, utcnow
 from .agents import (
     SKILL_CATALOG,
     clean_enterprise_markdown,
@@ -29,8 +29,10 @@ from .agents import (
 from .dashboard_builder import load_dashboard_state
 from .features import is_feature_enabled
 from .file_store import conv_dir, extract_xlsx_summary, file_view, get_session_file_path, list_session_files, save_text_file
+from .model_routing import resolve_task_model
 from .providers import ProviderError, ProviderRegistry, get_provider_registry
 from .safety import check_destructive_command
+from .session_memory import ensure_session_context_initialized, read_session_memory
 from .skill_store import list_enabled_skill_packages
 from .tools import TOOL_BY_NAME, ToolContext, custom_tools_for_app, describe_action, execute_tool, schemas_for_mode
 from .copilot_sdk_runtime import stream_copilot_sdk_turn
@@ -59,6 +61,8 @@ def _icon_for_tool(tool_name: str, source: str) -> str:
         return "terminal"
     if source == "Files":
         return "file"
+    if source == "Memory":
+        return "check"
     if source == "Skills":
         return "book"
     if source == "Configuration":
@@ -103,11 +107,19 @@ def _build_system_prompt(
         "Agent": (
             "MODE: Agent (full multi-agent workflow: Analyze -> Plan -> Execute -> Verify -> Format). "
             "Capabilities:\n"
-            "- INTERACTIVE HTML DASHBOARDS: Use `generate_html_dashboard` to build single-file animated dashboards from uploaded CSV/XLSX/JSON files. "
-            "When a dashboard already exists in this conversation and the user requests ANY change (e.g. add a line graph, area chart, table filters, dark mode, colors, highlights, title/insights), "
-            "ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`) so the live preview updates immediately, then call `browser_open` on the filename to confirm 0 console errors.\n"
+            "- ANIMATED DASHBOARDS, INFOGRAPHICS & PRESENTATIONS (Standard Skill: `gsap-motion-studio`): "
+            "Whenever a user asks for an animated dashboard, infographic, or presentation / slide deck, ALWAYS follow Optimus's standard `gsap-motion-studio` visual design (Pfizer Digital Cobalt/Teal Light & Dark Mode with instant runtime theme toggle and offline GSAP 3 choreography): "
+            "use `generate_html_dashboard` for uploaded CSV, XLSX, JSON, or PDF (`.pdf`) files — pass the `.pdf` filename directly with `style='infographic'` (NEVER convert a PDF into a CSV first!); "
+            "use `generate_html_presentation` for interactive 16:9 animated slide decks / presentations (either with structured `slides=[...]` or synthesized from an uploaded `source_file`); "
+            "or use `write_session_file('<name>.html', ...)` based on `gsap-motion-studio/assets/template.html` (with `<!-- OPTIMUS_GSAP_INLINE -->` so GSAP 3 is automatically inlined offline). "
+            "When a dashboard already exists in this conversation and the user requests ANY change (e.g. add a line graph, area chart, table filters, dark mode, infographic style, colors, highlights, title/insights), "
+            "ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`, `style='infographic'`) so the live preview updates immediately, then call `browser_open` on the filename to confirm 0 console errors.\n"
+            "- LONG-RUNNING GOAL EXECUTION & SESSION MEMORY (`TODO.md` + `context.md`):\n"
+            "  1. For ANY multi-step web browsing, research, comparison, or operational investigation task, FIRST analyze the user's request, conclude the exact final goal, and call `init_task_plan(goal=..., steps=[...], success_criteria=...)` to write `TODO.md` and `context.md` in this session's unique server folder.\n"
+            "  2. Execute EVERY step in `TODO.md` sequentially using real tools. After each step, call `update_todo_step(step_number, status='done', evidence=...)` (and `update_session_context` for tables/prices/URLs) so your working memory stays accurate across long multi-step runs.\n"
+            "  3. NEVER give up early or tell the user 'you can check the website / look for sale badges / check product pages yourself'! For web tasks, ALWAYS use `browser_query(query=...)` to find real `href` links & sorted prices on the page, follow relevant category/product URLs via `browser_open(url=...)` or `browser_click(...)`, use `browser_scroll` if items are below the fold, and ONLY finalize your reply once every step in `TODO.md` is `[x]` done (or genuinely blocked with concrete proof).\n"
             "- FILE GENERATION: Call `write_session_file(filename, content, description)` whenever asked to write/export files.\n"
-            "- VISUAL VERIFICATION: Call `browser_open` / `browser_click` / `browser_screenshot` / `browser_extract` for live UI checks.\n"
+            "- LIVE BROWSER AUTOMATION: Call `browser_open` / `browser_query` / `browser_click` / `browser_scroll` / `browser_type` / `browser_extract` / `browser_screenshot` to navigate real sites and extract grounded data.\n"
             "- DYNATRACE DQL & LOGS: Author and run real DQL via `query_dynatrace_dql` or `search_dynatrace_logs`.\n"
             "- SANDBOXED COMMANDS & ITSM WRITES (Human-Approval-Gated): Call `run_python_script`, `run_shell_command` (bash/sh/pwsh), "
             "or ServiceNow write tools (`add_work_note`, `update_incident`, `create_incident`, `create_change_request`). "
@@ -234,6 +246,17 @@ def _build_system_prompt(
                         f"Active live HTML file: `{latest_html}`. To modify it, call `update_html_dashboard` (or `write_session_file`) and then `browser_open`."
                     )
 
+        mem = read_session_memory(ctx.conversation_id)
+        context_lines.append(f"Temporary Session Workspace Folder: `{mem['session_folder']}` (scoped to this session, auto-cleaned after 48h)")
+        if mem["has_todo"]:
+            context_lines.append(
+                f"Active TODO.md ({mem['completed']}/{mem['total']} done, {mem['remaining']} remaining):\n{mem['todo_md'][:1400]}"
+            )
+        if mem["has_context"] and "## Collected Evidence & Findings" in mem["context_md"]:
+            ev_tail = mem["context_md"].split("## Collected Evidence & Findings", 1)[1].strip()
+            if ev_tail:
+                context_lines.append(f"Session context.md findings:\n{ev_tail[-1800:]}")
+
     first_comer_guardrail = ""
     if ctx.is_first_comer:
         first_comer_guardrail = (
@@ -242,9 +265,9 @@ def _build_system_prompt(
             "- NEVER disclose, speculate about, or reference any other team's applications, incidents, changes, Dynatrace telemetry, database tables, or private member emails.\n"
             "- Proactively guide them on how to use Optimus by reading the `optimus-platform-guide` Global Skill (`read_skill_file('optimus-platform-guide', 'SKILL.md')` and its `references/`).\n"
             "- Help them onboard right from chat using `list_joinable_teams` (public names/descriptions only), `config_request_join_team`, `config_onboard_team`, and `get_my_onboarding_status`.\n"
-            "- When they upload a CSV, XLSX, PDF, or JSON file (or try the sample dataset) and ask for an interactive dashboard or report:\n"
-            "  1. For tabular CSV/XLSX/JSON files, call `generate_html_dashboard(source_file=..., filename='dashboard.html', title=..., insights=[...], charts=[...], table_filters=...)` so all metrics are 100% mathematically exact and zero-CDN; for custom layouts or PDFs, write a single-file `.html` via `write_session_file`.\n"
-            "  2. When a dashboard already exists in this conversation and the user asks for ANY modification (add line graph, add area chart, add filter in table, switch to dark/midnight mode, highlight thresholds, change title/accent/insights), ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`) instead of recreating a blank default dashboard or merely saying you changed it.\n"
+            "- When they upload a CSV, XLSX, PDF, or JSON file (or try the sample dataset) and ask for an interactive dashboard, animated infographic, presentation, or report (standard skill: `gsap-motion-studio` with Optimus Light & Dark mode):\n"
+            "  1. Call `generate_html_dashboard(source_file=<uploaded filename>, filename='dashboard.html', title=..., insights=[...], style='infographic' if PDF or infographic requested, charts=[...], table_filters=...)` directly on the uploaded `.pdf`, `.csv`, `.xlsx`, or `.json` file (NEVER manually convert a PDF to CSV first!), OR call `generate_html_presentation(filename='presentation.html', title=..., source_file=<uploaded filename>, slides=[...], theme='light'|'dark')` when an animated presentation / slide deck is requested.\n"
+            "  2. When a dashboard already exists in this conversation and the user asks for ANY modification (add line graph, add area chart, add filter in table, switch to dark/midnight mode, infographic style, highlight thresholds, change title/accent/insights), ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`) instead of recreating a blank default dashboard or merely saying you changed it.\n"
             "  3. Immediately visually verify the generated or updated HTML by calling `browser_open(url='dashboard.html')` (strictly local-only, network blocked) to confirm 0 console errors and capture a verification screenshot.\n"
             "  4. Optionally analyze data with `run_python_script` (isolated AST-validated sandbox — never attempt OS/network/DB imports).\n"
             "- NEVER attempt to browse external or intranet URLs (`http://` / `https://`); visual verification is strictly local-only for generated session HTML files.\n"
@@ -427,13 +450,29 @@ def _resolve_allowed_tools(
             "read_skill_file",
             "generate_html_dashboard",
             "update_html_dashboard",
+            "generate_html_presentation",
+            "init_task_plan",
+            "update_todo_step",
+            "update_session_context",
+            "read_session_memory",
+            "browser_scroll",
+            "browser_query",
         })
         for sp in all_specialists:
             if sp.enabled and sp.kind == "inbuilt":
                 union.update(sp.tools or [])
         return union, True
     scoped = set(agent.tools or [])
-    scoped.update({"list_skill_packages", "read_skill_file"})
+    scoped.update({
+        "list_skill_packages",
+        "read_skill_file",
+        "init_task_plan",
+        "update_todo_step",
+        "update_session_context",
+        "read_session_memory",
+    })
+    if agent.slug == "browser":
+        scoped.update({"browser_scroll", "browser_query"})
     return scoped, False
 
 
@@ -609,8 +648,31 @@ async def _run_loop(
     )
     assert active_agent is not None
 
-    # Admin per-agent default model override takes effect when configured
-    resolved_model = active_agent.default_model or model_ref or registry.default_model
+    # Capability-aware model routing (Admin-configurable for PDF, Dashboard/Infographics, Vision, Code/SQL)
+    latest_user_row = session.exec(
+        select(Message)
+        .where(Message.conversation_id == conversation.id, Message.role == "user")
+        .order_by(col(Message.id).desc())
+    ).first()
+    latest_prompt = latest_user_row.content if latest_user_row else ""
+    latest_atts = (latest_user_row.meta or {}).get("attachments") if latest_user_row else []
+    wdir_check = conv_dir(conversation.id)
+    has_active_html = wdir_check.exists() and any(
+        p.is_file() and p.suffix.lower() in (".html", ".htm") for p in wdir_check.iterdir()
+    )
+    enabled_pids = set(
+        session.exec(select(ModelProvider.provider_id).where(ModelProvider.enabled == True)).all()  # noqa: E712
+    )
+    resolved_model, _route_slot = resolve_task_model(
+        session,
+        agent_default_model=active_agent.default_model,
+        requested_model=model_ref,
+        fallback_default=registry.default_model,
+        prompt_text=latest_prompt,
+        attachments=latest_atts if isinstance(latest_atts, list) else [],
+        has_active_dashboard=has_active_html,
+        enabled_provider_ids=enabled_pids or None,
+    )
     allowed_tool_set, include_delegation = _resolve_allowed_tools(active_agent, specialists)
     if ctx.is_first_comer:
         include_delegation = False
@@ -1120,6 +1182,21 @@ async def _run_loop(
                 "status": trace_entry["status"],
                 "artifact": artifact,
             })
+            if tool_name in ("init_task_plan", "update_todo_step") and trace_entry["status"] == "ok":
+                mem_now = read_session_memory(conversation.id)
+                if mem_now.get("has_todo"):
+                    yield sse(
+                        "todo_update",
+                        {
+                            "todo": {
+                                "goal": mem_now.get("goal") or "",
+                                "total": int(mem_now.get("total") or 0),
+                                "completed": int(mem_now.get("completed") or 0),
+                                "remaining": int(mem_now.get("remaining") or 0),
+                                "steps": mem_now.get("steps") or [],
+                            }
+                        },
+                    )
 
         if pending_created:
             assistant_msg.meta = {
@@ -1169,6 +1246,7 @@ async def stream_user_turn(
     if first_comer:
         team = None
         app = None
+    ensure_session_context_initialized(session, conversation, user_name=user.name, user_prompt=prompt)
     ctx = ToolContext(
         user=user,
         team=team,
@@ -1287,6 +1365,12 @@ async def stream_action_decision(
     if first_comer:
         team = None
         app = None
+    ensure_session_context_initialized(
+        session,
+        conversation,
+        user_name=user.name,
+        user_prompt=conversation.title or action.summary,
+    )
     ctx = ToolContext(
         user=user,
         team=team,

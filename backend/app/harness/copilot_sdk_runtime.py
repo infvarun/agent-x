@@ -64,6 +64,7 @@ from .features import is_feature_enabled
 from .file_store import conv_dir as conversation_dir, extract_xlsx_summary, get_session_file_path, list_session_files, save_text_file
 from .providers import ProviderError, get_provider_registry
 from .safety import check_destructive_command
+from .session_memory import read_session_memory
 from .skill_store import SKILLS_ROOT
 from .tools import (
     TOOL_BY_NAME,
@@ -180,6 +181,60 @@ def _strip_think_tags(text: str) -> str:
     if not text:
         return ""
     return _THINK_TAG_RE.sub("", text).strip()
+
+
+_PREMATURE_GIVEUP_RE = re.compile(
+    r"(?:"
+    r"you(?:'d| would| will| can)\s+(?:need to|want to|have to|check|visit|browse|look|compare|navigate)"
+    r"|check the (?:specific|product|official|website|store|apple)"
+    r"|depends on current"
+    r"|please (?:visit|check|navigate|browse|log ?in)"
+    r"|for (?:direct|full|actual|exact|current)[^.\n]{0,40}visit"
+    r"|visit the [a-z0-9 _-]{2,35} (?:product |store |main |official )?page"
+    r"|not listed (?:here|on this page)"
+    r"|look for [\"']?sale"
+    r"|manually check"
+    r"|i cannot (?:directly )?(?:determine|compare|see|access|find) (?:the )?(?:exact |current )?(?:price|cheapest|lowest|count)"
+    r")",
+    re.I,
+)
+_HARD_HANDOFF_RE = re.compile(
+    r"(?:for (?:direct|full|actual|exact|current)[^.\n]{0,40}visit|visit the [a-z0-9 _-]{2,35} (?:product |store |main |official )?page|not listed (?:here|on this page))",
+    re.I,
+)
+_PRICE_GOAL_RE = re.compile(r"\b(cheapest|lowest|price|cost|compare|how many|count|find all|find the)\b", re.I)
+_MULTI_STEP_GOAL_RE = re.compile(r"(?:https?://|\b(cheapest|lowest|compare|investigate|how many|find all|research|step by step|audit|root cause)\b)", re.I)
+_CURRENCY_RE = re.compile(r"\$\s?\d{1,3}(?:,\d{3})*(?:\.\d{2})?")
+
+
+def _requires_task_plan(user_prompt: str) -> bool:
+    return bool(_MULTI_STEP_GOAL_RE.search(user_prompt or ""))
+
+
+def _looks_like_premature_giveup(draft_text: str, tool_trace: list[dict[str, Any]], user_prompt: str) -> bool:
+    """Detect when Prime stopped after minimal effort or handed off a URL to the user instead of visiting it."""
+    txt = (draft_text or "").strip()
+    if not txt:
+        return False
+    used_browser = any(str(t.get("tool") or "").startswith("browser_") for t in tool_trace)
+    has_url = bool(re.search(r"https?://", user_prompt or "", re.I))
+    wants_concrete = bool(_PRICE_GOAL_RE.search(user_prompt or ""))
+    if not (used_browser or (has_url and wants_concrete)):
+        return False
+    # Hard hand-off (e.g. "not listed here; visit https://www.apple.com/watch/") is ALWAYS incomplete!
+    if _HARD_HANDOFF_RE.search(txt):
+        return True
+    if _PREMATURE_GIVEUP_RE.search(txt):
+        if re.search(r"\b(cheapest|lowest|price|cost)\b", user_prompt or "", re.I):
+            distinct_prices = {m.group(0).replace(" ", "") for m in _CURRENCY_RE.finditer(txt)}
+            if len(distinct_prices) < 2:
+                return True
+        elif len(tool_trace) <= 2:
+            return True
+    if used_browser and len(tool_trace) <= 1 and re.search(r"\b(cheapest|lowest|price|cost)\b", user_prompt or "", re.I):
+        if not _CURRENCY_RE.search(txt):
+            return True
+    return False
 
 
 def _ollama_reasoning_effort(byok_cfg: dict[str, Any]) -> str | None:
@@ -825,14 +880,20 @@ def _wrap_optimus_tools(
                         result_type="success",
                     )
 
-                # Read / File / Browser / DQL / SQL / Config / Skill tool: execute immediately
+                # Read / File / Browser / DQL / SQL / Config / Skill / Memory tool: execute immediately
+                step_detail = (
+                    str(args.get("goal") or "")
+                    or (f"Step {args.get('step_number')} -> {args.get('status')}: {args.get('evidence', '')}" if _tname == "update_todo_step" else "")
+                    or str(args.get("heading") or "")
+                    or str(args.get("sql") or args.get("dql") or args.get("url") or args.get("query") or args.get("target") or args.get("direction") or args.get("filename") or args.get("number") or "")
+                )[:120]
                 push_sse(
                     emit_activity(
                         "tool",
                         icon_for_tool(_tname, _tsource),
                         _owner,
                         f"{_owner} running {_tname.replace('_', ' ')}",
-                        detail=str(args.get("sql") or args.get("dql") or args.get("url") or args.get("filename") or args.get("number") or "")[:120],
+                        detail=step_detail,
                         status="done",
                     )
                 )
@@ -862,6 +923,23 @@ def _wrap_optimus_tools(
                     "arguments": args,
                 })
                 push_sse(_sse("tool_result", {"id": call_id, "tool": _tname, "source": _tsource, "agent": _owner, "status": tstatus, "artifact": artifact}))
+                if _tname in ("init_task_plan", "update_todo_step") and tstatus == "ok":
+                    mem_now = read_session_memory(conversation.id)
+                    if mem_now.get("has_todo"):
+                        push_sse(
+                            _sse(
+                                "todo_update",
+                                {
+                                    "todo": {
+                                        "goal": mem_now.get("goal") or "",
+                                        "total": int(mem_now.get("total") or 0),
+                                        "completed": int(mem_now.get("completed") or 0),
+                                        "remaining": int(mem_now.get("remaining") or 0),
+                                        "steps": mem_now.get("steps") or [],
+                                    }
+                                },
+                            )
+                        )
                 return ToolResult(
                     text_result_for_llm=json.dumps(result, default=str),
                     result_type="failure" if tstatus == "error" else "success",
@@ -1149,39 +1227,137 @@ async def stream_copilot_sdk_turn(
             on_event=on_sdk_event,
         )
 
-        await copilot_session.send(
-            prompt_text,
-            attachments=sdk_attachments or None,  # type: ignore[arg-type]
-        )
-
-        timeout_s = float(get_settings().llm_timeout_seconds)
+        settings_obj = get_settings()
+        timeout_s = float(settings_obj.llm_timeout_seconds)
+        max_rounds = max(1, int(settings_obj.agent_max_continuation_rounds)) if mode == "Agent" else 1
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_s
 
-        while True:
-            remaining = max(0.5, deadline - loop.time())
-            try:
-                kind, payload = await asyncio.wait_for(queue.get(), timeout=remaining)
-            except asyncio.TimeoutError:
-                sdk_error_msg["text"] = f"Request timed out after {int(timeout_s)}s. Please try again."
+        active_prompt = prompt_text
+        if mode == "Agent" and not ctx.is_first_comer and _requires_task_plan(prompt_text):
+            existing_mem = read_session_memory(conversation.id)
+            if not existing_mem["has_todo"]:
+                active_prompt = (
+                    f"{prompt_text}\n\n"
+                    "[AUTONOMOUS GOAL PROTOCOL: First analyze this request, conclude the exact final goal, and call "
+                    "`init_task_plan(goal=..., steps=[...], success_criteria=...)` to create `TODO.md` and update `context.md` "
+                    "in your session folder. Then execute EVERY step sequentially using your tools (`browser_open`, `browser_query`, "
+                    "`browser_click`, `browser_scroll`, etc.), updating `TODO.md` via `update_todo_step` and saving findings in `context.md`. "
+                    "If the initial page only lists accessories or navigation links rather than the actual target product/answer, "
+                    "follow the actual product/store link yourself — NEVER tell the user to visit another URL themselves.]"
+                )
+        active_attachments = sdk_attachments or None
+        no_progress_rounds = 0
+
+        for round_idx in range(1, max_rounds + 1):
+            streamed_chunks.clear()
+            final_msg_fallback["text"] = ""
+            sdk_error_msg["text"] = ""
+            tools_before_round = len(tool_trace)
+
+            await copilot_session.send(
+                active_prompt,
+                attachments=active_attachments,  # type: ignore[arg-type]
+            )
+            active_attachments = None  # Only attach blobs on round 1
+
+            # Activity-resetting idle timeout so active multi-step autonomous runs never get cut off mid-tool!
+            round_started = loop.time()
+            hard_round_deadline = round_started + max(420.0, timeout_s * 2.5)
+            idle_deadline = round_started + timeout_s
+            while True:
+                now_t = loop.time()
+                remaining = max(0.5, min(idle_deadline, hard_round_deadline) - now_t)
                 try:
-                    await copilot_session.abort()
-                except Exception:
-                    pass
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    sdk_error_msg["text"] = f"Request timed out after {int(timeout_s)}s of inactivity. Please try again."
+                    try:
+                        await copilot_session.abort()
+                    except Exception:
+                        pass
+                    break
+
+                # Reset inactivity timer whenever any tool/token/activity event arrives
+                idle_deadline = loop.time() + timeout_s
+
+                if kind == "sse":
+                    yield payload
+                elif kind == "error":
+                    sdk_error_msg["text"] = str(payload or "Prime session error")
+                    break
+                elif kind == "idle":
+                    while not queue.empty():
+                        k2, p2 = queue.get_nowait()
+                        if k2 == "sse":
+                            yield p2
+                    break
+
+            if pending_created or sdk_error_msg["text"] or round_idx >= max_rounds:
                 break
 
-            if kind == "sse":
-                yield payload
-            elif kind == "error":
-                sdk_error_msg["text"] = str(payload or "Prime session error")
+            made_tool_progress = len(tool_trace) > tools_before_round
+            no_progress_rounds = 0 if made_tool_progress else (no_progress_rounds + 1)
+            if no_progress_rounds >= 2:
                 break
-            elif kind == "idle":
-                # Drain any already-queued SSE chunks before finishing
-                while not queue.empty():
-                    k2, p2 = queue.get_nowait()
-                    if k2 == "sse":
-                        yield p2
-                break
+
+            round_raw = "".join(streamed_chunks) or final_msg_fallback["text"]
+            round_clean = clean_enterprise_markdown(_strip_think_tags(round_raw))
+            mem = read_session_memory(conversation.id)
+
+            # Autonomous Continuation #1: TODO.md still has unchecked steps remaining!
+            if mem["has_todo"] and mem["remaining"] > 0:
+                nxt = mem.get("next_step") or {}
+                step_num = nxt.get("step", "?")
+                step_txt = str(nxt.get("text") or "")[:90]
+                yield emit_activity(
+                    "plan",
+                    "check",
+                    agent.name,
+                    f"Continuing TODO.md ({mem['completed']}/{mem['total']} done · Next: Step {step_num})",
+                    detail=step_txt,
+                    status="done",
+                )
+                if streamed_chunks:
+                    yield _sse("replace_text", {"text": ""})
+                active_prompt = (
+                    f"You are in autonomous long-running Agent mode (round {round_idx + 1}/{max_rounds}). "
+                    f"`TODO.md` still has {mem['remaining']} unfinished step(s):\n\n"
+                    f"{mem['todo_md']}\n"
+                    f"Execute Step {step_num} now using your tools (`browser_query`, `browser_open`, `browser_click`, `browser_scroll`, etc.). "
+                    "After completing each step, call `update_todo_step(step_number=..., status='done', evidence=...)` "
+                    "(or `status='blocked'` ONLY if genuinely unreachable after trying alternative links/URLs) and log key data into `context.md`. "
+                    "Do NOT instruct the user to check manually — finish ALL remaining steps and only then present the verified final answer."
+                )
+                continue
+
+            # Autonomous Continuation #2: Premature give-up or URL hand-off detected!
+            if _looks_like_premature_giveup(round_clean, tool_trace, prompt_text):
+                yield emit_activity(
+                    "plan",
+                    "check",
+                    agent.name,
+                    "Goal incomplete — following remaining links & continuing autonomously",
+                    detail="Inspecting actual product/target pages and updating TODO.md & context.md",
+                    status="done",
+                )
+                if streamed_chunks:
+                    yield _sse("replace_text", {"text": ""})
+                plan_step_hint = (
+                    ""
+                    if mem["has_todo"]
+                    else "1. Call `init_task_plan(goal=..., steps=[...], success_criteria=...)` to create `TODO.md` and `context.md`.\n"
+                )
+                active_prompt = (
+                    "STOP — your previous draft either gave up early or told the user to visit another page themselves (e.g. 'not listed here, visit ...').\n"
+                    "NEVER hand a URL off to the user when you have live browser tools!\n"
+                    f"{plan_step_hint}"
+                    "Follow the direct product/store URL yourself right now using `browser_open(url=...)` (e.g., if you suggested visiting another page like `/watch/` or `/shop/buy-watch`, open it now!), "
+                    "run `browser_query` and/or `browser_scroll` to extract the real product models, exact dollar prices, and direct URLs, "
+                    "record them in `context.md` and check off `TODO.md` via `update_todo_step`, and ONLY THEN provide the complete grounded comparison table."
+                )
+                continue
+
+            break
     except Exception as exc:
         yield _sse("error", {"message": f"Prime execution error: {exc}"})
         return
@@ -1193,17 +1369,62 @@ async def stream_copilot_sdk_turn(
                 pass
 
     if sdk_error_msg["text"] and not pending_created and not streamed_chunks and not final_msg_fallback["text"]:
+        err_reply = (
+            "### Request Could Not Complete\n\n"
+            f"- **Details:** {sdk_error_msg['text']}\n"
+            "- **Next Step:** Please retry your request or simplify the prompt. Any files generated before the interruption remain available below."
+        )
+        session.add(
+            Message(
+                conversation_id=conversation.id,
+                role="assistant",
+                content=err_reply,
+                meta={
+                    "model": byok["model_ref"],
+                    "mode": mode,
+                    "agent": agent.name,
+                    "agent_slug": agent.slug,
+                    "error": sdk_error_msg["text"],
+                    "artifacts": artifacts,
+                    "tool_trace": tool_trace,
+                    "activities": activities,
+                },
+            )
+        )
+        conversation.updated_at = utcnow()
+        session.add(conversation)
+        session.commit()
         yield _sse("error", {"message": sdk_error_msg["text"]})
         return
 
     raw_text = "".join(streamed_chunks) or final_msg_fallback["text"]
     cleaned_text = clean_enterprise_markdown(_strip_think_tags(raw_text))
+    if not cleaned_text and not pending_created:
+        if any(a.get("kind") == "html_preview" for a in artifacts):
+            cleaned_text = "### Dashboard Ready\n\n- Your interactive HTML dashboard has been generated and loaded in the Live Preview pane."
+        elif artifacts:
+            cleaned_text = "### Completed\n\n- Generated the requested output artifacts below."
+        else:
+            cleaned_text = "### No Response Generated\n\n- Prime could not finalize a response for this turn. Please retry or rephrase your request."
 
     # Emit cleaned text or replace streamed text if Formatting Agent removed emojis/filler/<think>
     if cleaned_text and not streamed_chunks:
         yield _sse("token", {"text": cleaned_text})
     elif streamed_chunks and cleaned_text != "".join(streamed_chunks):
         yield _sse("replace_text", {"text": cleaned_text})
+
+    mem_final = read_session_memory(conversation.id)
+    todo_snapshot = (
+        {
+            "goal": mem_final.get("goal") or "",
+            "total": int(mem_final.get("total") or 0),
+            "completed": int(mem_final.get("completed") or 0),
+            "remaining": int(mem_final.get("remaining") or 0),
+            "steps": mem_final.get("steps") or [],
+        }
+        if mem_final.get("has_todo")
+        else None
+    )
 
     # If approval-gated write tool(s) paused the turn, update the persisted assistant turn & emit awaiting_approval
     if pending_created:
@@ -1230,6 +1451,7 @@ async def stream_copilot_sdk_turn(
             "artifacts": artifacts,
             "tool_trace": tool_trace,
             "activities": activities,
+            "todo": todo_snapshot,
         }
         session.add(assistant_msg)
         for act in pending_created:
@@ -1249,6 +1471,7 @@ async def stream_copilot_sdk_turn(
             "artifacts": artifacts,
             "tool_trace": tool_trace,
             "activities": activities,
+            "todo": todo_snapshot,
             "files": list_session_files(session, conversation.id),
             "session_permissions": list(conversation.session_permissions or []),
             "model": byok["model_ref"],
@@ -1300,6 +1523,7 @@ async def stream_copilot_sdk_turn(
             "artifacts": artifacts,
             "tool_trace": tool_trace,
             "activities": activities,
+            "todo": todo_snapshot,
         },
     )
     session.add(assistant_msg)
@@ -1322,6 +1546,7 @@ async def stream_copilot_sdk_turn(
         "artifacts": artifacts,
         "tool_trace": tool_trace,
         "activities": activities,
+        "todo": todo_snapshot,
         "session_permissions": list(conversation.session_permissions or []),
         "model": byok["model_ref"],
         "mode": mode,

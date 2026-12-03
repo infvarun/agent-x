@@ -10,7 +10,9 @@
     "format": "oxfmt"
   },
   "dependencies": {
+    "@gsap/react": "^2.1.2",
     "@xyflow/react": "^13.0.3",
+    "gsap": "^3.15.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.1.0",

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   downloadAuthenticatedFile,
   fetchAuthenticatedBlobUrl,
@@ -17,6 +17,7 @@ import type {
   PendingAction,
   SessionFile,
   SqlResultData,
+  TodoPlanState,
   ToolTraceItem,
 } from "../types";
 import { Icon, type Glyph } from "./Icons";
@@ -39,6 +40,7 @@ export interface ActiveTurnView {
   diagram: string[];
   toolTrace: ToolTraceItem[];
   activities: AgentActivityItem[];
+  todo?: TodoPlanState | null;
   sessionPermissions: string[];
   artifacts: Artifact[];
   actions: PendingAction[];
@@ -54,6 +56,7 @@ function activityGlyph(icon?: string): Glyph {
     activity: "activity",
     terminal: "terminal",
     sliders: "sliders",
+    wrench: "sliders",
     layout: "layout",
     globe: "globe",
     shield: "shield",
@@ -65,53 +68,250 @@ function activityGlyph(icon?: string): Glyph {
     book: "book",
     team: "team",
     app: "app",
+    layers: "layers",
+    code: "code",
+    plug: "plug",
+    cpu: "cpu",
+    folder: "folder",
   };
   return map[icon || ""] ?? "sparkle";
+}
+
+const TOOL_VERB_MAP: Record<string, string> = {
+  "init task plan": "Created task plan",
+  "update todo step": "Updated checklist",
+  "update session context": "Saved session memory",
+  "read session memory": "Read session memory",
+  "browser open": "Opened page",
+  "browser click": "Clicked element",
+  "browser scroll": "Scrolled page",
+  "browser query": "Inspected page",
+  "browser screenshot": "Captured screenshot",
+  "browser fill": "Entered text",
+  "create html dashboard": "Built live dashboard",
+  "generate html dashboard": "Built animated dashboard",
+  "update html dashboard": "Updated live dashboard",
+  "generate html presentation": "Built animated presentation",
+  "analyze uploaded pdf": "Analyzed PDF document",
+  "read session file": "Read file",
+  "write session file": "Wrote file",
+  "list session files": "Listed workspace files",
+  "run python script": "Ran Python script",
+  "run shell command": "Ran shell command",
+  "inspect database schema": "Inspected database schema",
+  "run readonly sql query": "Ran SQL query",
+  "validate sql dialect": "Validated SQL query",
+  "query dynatrace dql": "Ran Dynatrace DQL",
+  "search dynatrace logs": "Searched Dynatrace logs",
+  "list incidents": "Checked ServiceNow incidents",
+  "get incident": "Inspected incident",
+  "list changes": "Checked change requests",
+  "create environment": "Created environment",
+  "add db connection": "Added database connector",
+  "add nas connection": "Added storage connector",
+  "store vault secret": "Stored encrypted secret",
+  "list vault secrets": "Checked Credential Vault",
+  "create python connector": "Created custom connector",
+  "attach reusable connector": "Attached custom connector",
+  "list reusable connectors": "Checked custom connectors",
+  "configure app agents": "Updated active agents",
+  "list available agents": "Checked available agents",
+  "configure servicenow": "Updated ServiceNow",
+  "configure dynatrace": "Updated Dynatrace",
+  "add integration": "Added integration",
+  "add app skill": "Added application skill",
+  "add custom tool": "Registered custom tool",
+  "delegate to agent": "Delegated to specialist",
+};
+
+function humanizeActivity(step: AgentActivityItem): { verb: string; detail: string } {
+  const raw = (step.label || "").trim();
+  const detail = (step.detail || "").trim();
+  const low = raw.toLowerCase();
+
+  if (low.includes("analyzing request")) return { verb: "Analyzing request", detail };
+  if (low.endsWith("thinking...") || low.endsWith("thinking…")) return { verb: "Reasoning", detail };
+  if (low.startsWith("polished executive output")) return { verb: "Formatted response", detail: "" };
+  if (low.startsWith("continuing todo.md")) {
+    return { verb: raw.replace(/TODO\.md/gi, "plan"), detail };
+  }
+
+  const runMatch = raw.match(/^.+?\s+running\s+(.+)$/i);
+  if (runMatch) {
+    const key = runMatch[1].trim().toLowerCase().replace(/_/g, " ");
+    const mapped = TOOL_VERB_MAP[key];
+    if (mapped) return { verb: mapped, detail };
+    return { verb: key.charAt(0).toUpperCase() + key.slice(1), detail };
+  }
+
+  return { verb: raw || "Working", detail };
+}
+
+export function CopilotTodoCard({
+  todo,
+  streaming,
+  compact = false,
+}: {
+  todo?: TodoPlanState | null;
+  streaming?: boolean;
+  compact?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(true);
+  const prevStreamingRef = useRef(Boolean(streaming));
+
+  useEffect(() => {
+    if (streaming) {
+      setExpanded(true);
+    } else if (prevStreamingRef.current && !streaming && todo && todo.remaining === 0 && todo.total > 5) {
+      setExpanded(false);
+    }
+    prevStreamingRef.current = Boolean(streaming);
+  }, [streaming, todo]);
+
+  if (!todo || !todo.steps || todo.steps.length === 0) return null;
+
+  const pct = todo.total > 0 ? Math.round((todo.completed / todo.total) * 100) : 0;
+  const allDone = todo.total > 0 && todo.remaining === 0;
+
+  return (
+    <div
+      className={`vsc-todo-card${compact ? " is-compact" : ""}${allDone ? " is-complete" : ""}`}
+      role="region"
+      aria-label="Task plan checklist"
+    >
+      <button
+        type="button"
+        className="vsc-todo-head"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <div className="vsc-todo-head-left">
+          <span className={`vsc-todo-badge-icon${allDone ? " is-done" : streaming ? " is-working" : ""}`}>
+            <Icon
+              name={allDone ? "check" : streaming ? "loader" : "layers"}
+              size={12}
+              className={!allDone && streaming ? "spin" : undefined}
+            />
+          </span>
+          <span className="vsc-todo-kicker">Plan</span>
+          {todo.goal ? <span className="vsc-todo-goal">{todo.goal}</span> : null}
+        </div>
+        <div className="vsc-todo-head-right">
+          <span className={`vsc-todo-fraction${allDone ? " is-done" : ""}`}>
+            {todo.completed} / {todo.total}
+          </span>
+          <Icon name="chevron" size={13} className={`vsc-chevron${expanded ? " is-open" : ""}`} />
+        </div>
+      </button>
+
+      <div className="vsc-todo-track" aria-hidden="true">
+        <div className="vsc-todo-fill" style={{ width: `${pct}%` }} />
+      </div>
+
+      {expanded ? (
+        <ol className="vsc-todo-list">
+          {todo.steps.map((st) => {
+            const parts = st.text.split(" — ");
+            const mainText = parts[0];
+            const evidence = parts.length > 1 ? parts.slice(1).join(" — ") : "";
+            return (
+              <li key={`${st.step}-${mainText}`} className={`vsc-todo-row is-${st.status}`}>
+                <span className="vsc-todo-mark" aria-label={st.status}>
+                  {st.status === "done" ? (
+                    <Icon name="check" size={11} />
+                  ) : st.status === "in_progress" ? (
+                    <Icon name="loader" size={11} className="spin" />
+                  ) : st.status === "blocked" ? (
+                    <Icon name="alert" size={11} />
+                  ) : (
+                    <span className="vsc-todo-dot" />
+                  )}
+                </span>
+                <div className="vsc-todo-row-body">
+                  <span className="vsc-todo-row-text">{mainText}</span>
+                  {evidence ? <span className="vsc-todo-row-evidence">{evidence}</span> : null}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+    </div>
+  );
 }
 
 export function CopilotActivityTimeline({
   activities,
   streaming,
   agentName,
+  compact = false,
 }: {
   activities: AgentActivityItem[];
   streaming: boolean;
   agentName: string;
+  compact?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(streaming);
+  const prevStreamingRef = useRef(streaming);
+
+  useEffect(() => {
+    if (streaming) {
+      setExpanded(true);
+    } else if (prevStreamingRef.current && !streaming) {
+      setExpanded(false);
+    }
+    prevStreamingRef.current = streaming;
+  }, [streaming]);
 
   if (!activities.length && !streaming) return null;
 
+  const latest = activities[activities.length - 1];
+  const latestHuman = latest ? humanizeActivity(latest) : null;
+  const hasError = activities.some((a) => a.status === "error");
+
   return (
-    <div className="copilot-timeline" role="region" aria-label="Copilot execution steps">
+    <div
+      className={`vsc-worklog${compact ? " is-compact" : ""}${streaming ? " is-streaming" : ""}${expanded ? " is-expanded" : ""}`}
+      role="region"
+      aria-label="Working log"
+    >
       <button
         type="button"
-        className="copilot-timeline-head"
+        className="vsc-worklog-head"
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          {streaming ? (
-            <Icon name="loader" size={14} className="spin" />
-          ) : (
-            <Icon name="sparkle" size={14} />
-          )}
-          <strong style={{ fontSize: 12.5, color: "var(--ink-deep)" }}>
-            {streaming ? `${agentName} is thinking & running tools…` : `Copilot execution trace`}
-          </strong>
-          <span className="pill pill-pfizer" style={{ fontSize: 10.5, padding: "2px 8px" }}>
-            {activities.length} step{activities.length === 1 ? "" : "s"}
+        <div className="vsc-worklog-head-left">
+          <span className={`vsc-worklog-status${streaming ? " is-live" : hasError ? " is-error" : " is-done"}`}>
+            <Icon
+              name={streaming ? "loader" : hasError ? "alert" : "check"}
+              size={12}
+              className={streaming ? "spin" : undefined}
+            />
           </span>
+          {streaming ? (
+            <span className="vsc-worklog-title vsc-shimmer-text">
+              {latestHuman ? `${latestHuman.verb}…` : `${agentName} working…`}
+            </span>
+          ) : (
+            <span className="vsc-worklog-title">
+              Completed · {activities.length} step{activities.length === 1 ? "" : "s"}
+            </span>
+          )}
+          {streaming && latestHuman?.detail ? (
+            <span className="vsc-worklog-live-detail mono">{latestHuman.detail}</span>
+          ) : null}
         </div>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--steel)" }}>
-          {expanded ? "Hide steps" : "Show steps"}
-          <Icon name="chevron" size={13} />
+        <span className="vsc-worklog-toggle">
+          {expanded ? "Hide" : "Inspect"}
+          <Icon name="chevron" size={12} className={`vsc-chevron${expanded ? " is-open" : ""}`} />
         </span>
       </button>
 
       {expanded ? (
-        <ol className="copilot-timeline-list">
+        <ol className="vsc-worklog-list">
           {activities.map((step) => {
+            const { verb, detail } = humanizeActivity(step);
             const stateClass =
               step.status === "error"
                 ? " is-error"
@@ -121,34 +321,28 @@ export function CopilotActivityTimeline({
                     ? " is-running"
                     : " is-done";
             return (
-              <li key={step.id} className={`copilot-step${stateClass}`}>
-                <span className="copilot-step-icon">
+              <li key={step.id} className={`vsc-worklog-row${stateClass}`}>
+                <span className="vsc-worklog-node">
                   <Icon
                     name={step.status === "running" ? "loader" : activityGlyph(step.icon)}
-                    size={13}
+                    size={11}
                     className={step.status === "running" ? "spin" : undefined}
                   />
                 </span>
-                <div className="copilot-step-body">
-                  <div className="copilot-step-top">
-                    <span className="copilot-step-agent">{step.agent}</span>
-                    <span className="copilot-step-label">{step.label}</span>
-                  </div>
-                  {step.detail ? <div className="copilot-step-detail mono">{step.detail}</div> : null}
+                <div className="vsc-worklog-row-main">
+                  <span className="vsc-worklog-verb">{verb}</span>
+                  {detail ? <span className="vsc-worklog-detail mono">{detail}</span> : null}
                 </div>
               </li>
             );
           })}
           {streaming ? (
-            <li className="copilot-step is-running">
-              <span className="copilot-step-icon">
-                <Icon name="loader" size={13} className="spin" />
+            <li className="vsc-worklog-row is-running">
+              <span className="vsc-worklog-node">
+                <Icon name="loader" size={11} className="spin" />
               </span>
-              <div className="copilot-step-body">
-                <div className="copilot-step-top">
-                  <span className="copilot-step-agent">{agentName}</span>
-                  <span className="copilot-step-label">Synthesizing grounded results…</span>
-                </div>
+              <div className="vsc-worklog-row-main">
+                <span className="vsc-worklog-verb vsc-shimmer-text">Synthesizing grounded results…</span>
               </div>
             </li>
           ) : null}
@@ -1057,7 +1251,8 @@ export function ResultView({
         </div>
       ) : null}
 
-      {/* Copilot SDK-Style Step-by-Step Thinking & Tool Activity Timeline */}
+      {/* Live TODO Task Plan Checklist & Sleek VS Code Copilot Working Log */}
+      <CopilotTodoCard todo={turn.todo} streaming={turn.streaming} />
       <CopilotActivityTimeline
         activities={turn.activities}
         streaming={turn.streaming}

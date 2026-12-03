@@ -1,4 +1,5 @@
 import { memo } from "react";
+import { InteractiveMascot } from "./InteractiveMascot";
 
 const GLYPHS = {
   arrow: "M5 12h14M13 6l6 6-6 6",
@@ -76,28 +77,16 @@ export const Icon = memo(function Icon({
   );
 });
 
-export const Mascot = memo(function Mascot({ size = 44 }: { size?: number }) {
-  return (
-    <img
-      src="/prime-mascot.png"
-      width={size}
-      height={size}
-      alt=""
-      aria-hidden="true"
-      draggable={false}
-      className="prime-mascot-svg"
-      style={{
-        width: size,
-        height: size,
-        objectFit: "contain",
-        display: "block",
-        flexShrink: 0,
-        filter: "drop-shadow(0 3px 8px rgba(5, 0, 56, 0.14))",
-      }}
-    />
-  );
+export const Mascot = memo(function Mascot({
+  size = 44,
+  reactive = true,
+}: {
+  size?: number;
+  reactive?: boolean;
+}) {
+  return <InteractiveMascot size={size} reactive={reactive} />;
 });
 
 export const PrimeMark = memo(function PrimeMark({ size = 28 }: { size?: number }) {
-  return <Mascot size={size} />;
+  return <Mascot size={size} reactive={false} />;
 });

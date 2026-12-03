@@ -14,6 +14,7 @@ import shutil
 import sys
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from sqlmodel import Session, col, func, select
@@ -23,7 +24,7 @@ from ..integrations.base import METRICS, ConnectorError
 from ..integrations.registry import get_itsm, get_observability
 from ..models import AppManager, ApprovalRequest, CustomConnector, SkillPackage, Team, TeamApplication, TeamMember, User, iso_utc, utcnow
 from .browser_engine import BrowserError, get_browser_engine
-from .dashboard_builder import build_animated_html_dashboard, update_existing_dashboard
+from .dashboard_builder import _normalize_escaped_newlines, build_animated_html_dashboard, update_existing_dashboard
 from .db_connectors import query_db_connector_readonly
 from .dql_engine import execute_dql
 from .features import is_feature_enabled
@@ -37,6 +38,7 @@ from .file_store import (
 from .python_connectors import run_python_connector
 from .python_sandbox import run_isolated_python
 from .safety import check_destructive_command
+from .session_memory import append_session_context, init_task_plan, read_session_memory, update_todo_step
 from .skill_store import list_enabled_skill_packages, read_skill_package_file
 from .sql_engine import execute_readonly_sql, inspect_schema, validate_sql_dialect
 
@@ -400,10 +402,102 @@ TOOL_SPECS: list[ToolSpec] = [
         },
     ),
     ToolSpec(
+        name="browser_scroll",
+        description="Scroll the currently open browser page ('down', 'up', 'bottom', or 'top') to load lazy-rendered products, tables, or sections, then capture an updated screenshot with newly visible interactive links and prices.",
+        kind="read",
+        source="Browser",
+        parameters={
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["down", "up", "bottom", "top"], "description": "Scroll direction (default: down)."},
+                "pixels": {"type": "integer", "description": "Pixels to scroll for up/down (default: 900)."},
+            },
+        },
+    ),
+    ToolSpec(
+        name="browser_query",
+        description="Fast DOM inspection across the ENTIRE loaded browser page: find all matching links (with exact href URLs), extract all priced items/products sorted cheapest-first, and return matching text snippets without taking extra screenshots.",
+        kind="read",
+        source="Browser",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional keywords to filter links, products, prices, and text (e.g. 'watch', 'SE', 'band', 'price'). Leave blank to list top links and cheapest items on the page."},
+                "include_prices": {"type": "boolean", "description": "Extract priced items sorted ascending by price (default: true)."},
+                "include_links": {"type": "boolean", "description": "Extract matching links with full href URLs (default: true)."},
+                "limit": {"type": "integer", "description": "Max links and priced items to return (default: 30)."},
+            },
+        },
+    ),
+    ToolSpec(
         name="browser_close",
         description="Close the active browser session when web inspection is complete.",
         kind="read",
         source="Browser",
+        parameters={"type": "object", "properties": {}},
+    ),
+    # --- Session Working Memory & Goal-Driven Task Planning (`TODO.md` + `context.md`) ---
+    ToolSpec(
+        name="init_task_plan",
+        description=(
+            "Analyze the user's request, conclude the exact final goal & success criteria, and write a persistent step-by-step "
+            "`TODO.md` checklist plus `context.md` working memory inside this user's unique temporary session folder. "
+            "ALWAYS call this first on any multi-step web browsing, research, comparison, or operational investigation task."
+        ),
+        kind="read",
+        source="Memory",
+        parameters={
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Clear, concrete statement of the final goal to achieve before replying."},
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ordered list of 2 to 8 concrete steps to execute sequentially until the goal is achieved.",
+                },
+                "success_criteria": {"type": "string", "description": "What concrete verified data/proof must be collected to mark the goal done."},
+                "notes": {"type": "string", "description": "Optional initial analysis or strategy notes saved into context.md."},
+            },
+            "required": ["goal", "steps"],
+        },
+    ),
+    ToolSpec(
+        name="update_todo_step",
+        description=(
+            "Update a step in `TODO.md` (`done`, `in_progress`, `blocked`, or `pending`) and automatically log the step's "
+            "grounded evidence/findings into `context.md`. Call this after completing each step in your plan."
+        ),
+        kind="read",
+        source="Memory",
+        parameters={
+            "type": "object",
+            "properties": {
+                "step_number": {"type": "integer", "description": "1-based step number in TODO.md."},
+                "status": {"type": "string", "enum": ["done", "in_progress", "blocked", "pending"], "description": "Updated status for this step."},
+                "evidence": {"type": "string", "description": "Concise grounded findings, URLs, prices, or observations recorded into TODO.md and context.md."},
+            },
+            "required": ["step_number", "status"],
+        },
+    ),
+    ToolSpec(
+        name="update_session_context",
+        description="Record discovered facts, extracted product prices, visited URLs, or intermediate notes into this session's temporary `context.md` memory file.",
+        kind="read",
+        source="Memory",
+        parameters={
+            "type": "object",
+            "properties": {
+                "heading": {"type": "string", "description": "Short section heading, e.g. 'Apple Watch Prices Extracted'."},
+                "content": {"type": "string", "description": "Grounded facts, prices, URLs, or tables to remember in this session."},
+            },
+            "required": ["heading", "content"],
+        },
+    ),
+    ToolSpec(
+        name="read_session_memory",
+        description="Read this session's `TODO.md` checklist (including remaining unchecked steps) and `context.md` working memory.",
+        kind="read",
+        source="Memory",
         parameters={"type": "object", "properties": {}},
     ),
     # --- Orchestrator Delegation (Prime) ---
@@ -463,25 +557,26 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec(
         name="generate_html_dashboard",
         description=(
-            "Build a polished, 100% self-contained single-file animated interactive HTML dashboard directly from an uploaded "
-            "CSV, Excel (.xlsx), or JSON file in this conversation sandbox (KPI count-up cards, interactive filters, live search, "
-            "animated SVG bar/line/area/donut charts, optional per-column table filters, and sortable table — zero external CDNs). "
+            "Build a polished, 100% self-contained single-file animated interactive HTML dashboard or infographic directly from an uploaded "
+            "CSV, Excel (.xlsx), JSON, or PDF (.pdf) file in this conversation sandbox (animated infographic hero, document metadata cards, "
+            "KPI count-up cards, interactive filters, live search, animated SVG bar/line/area/donut charts, optional per-column table filters, "
+            "and sortable table — zero external CDNs). Pass a .pdf filename directly (do NOT convert PDF to CSV first). "
             "Call `browser_open` on the generated filename afterward to visually verify 0 console errors. "
-            "To modify an existing dashboard later (e.g. add line graph, add table filters, change theme/colors), call `update_html_dashboard` instead."
+            "To modify an existing dashboard later (e.g. add line graph, add table filters, change theme/style/colors), call `update_html_dashboard` instead."
         ),
         kind="read",
         source="Dashboard Studio",
         parameters={
             "type": "object",
             "properties": {
-                "source_file": {"type": "string", "description": "Filename of the uploaded CSV, XLSX, or JSON file in this session (e.g. sample-quarterly-sla-metrics.csv)."},
+                "source_file": {"type": "string", "description": "Filename of the uploaded CSV, XLSX, JSON, or PDF file in this session (e.g. Site_Summary_Report.pdf or sample-quarterly-sla-metrics.csv)."},
                 "filename": {"type": "string", "description": "Output HTML filename (default: dashboard.html)."},
-                "title": {"type": "string", "description": "Executive dashboard title."},
-                "subtitle": {"type": "string", "description": "Short subtitle describing the dataset."},
+                "title": {"type": "string", "description": "Executive dashboard or infographic title."},
+                "subtitle": {"type": "string", "description": "Short subtitle describing the report or dataset."},
                 "insights": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional 2-4 concise executive insight badges grounded in the dataset.",
+                    "description": "Optional 2-4 concise executive insight badges grounded in the document/dataset.",
                 },
                 "charts": {
                     "type": "array",
@@ -496,6 +591,11 @@ TOOL_SPECS: list[ToolSpec] = [
                     "type": "string",
                     "enum": ["light", "dark", "midnight"],
                     "description": "Visual theme (default: 'light').",
+                },
+                "style": {
+                    "type": "string",
+                    "enum": ["executive", "infographic"],
+                    "description": "Visual layout style: 'infographic' (animated gradient hero, metadata cards & visual section tiles — default for PDFs) or 'executive'.",
                 },
                 "accent_color": {
                     "type": "string",
@@ -544,6 +644,11 @@ TOOL_SPECS: list[ToolSpec] = [
                     "enum": ["light", "dark", "midnight"],
                     "description": "Switch the dashboard theme.",
                 },
+                "style": {
+                    "type": "string",
+                    "enum": ["executive", "infographic"],
+                    "description": "Switch between 'infographic' (animated gradient hero & infographic tiles) and 'executive'.",
+                },
                 "accent_color": {"type": "string", "description": "Hex accent color (e.g. '#0d9488', '#6366f1')."},
                 "title": {"type": "string", "description": "Updated dashboard title."},
                 "subtitle": {"type": "string", "description": "Updated dashboard subtitle."},
@@ -585,6 +690,82 @@ TOOL_SPECS: list[ToolSpec] = [
                         },
                     },
                     "description": "Optional exact search/replace patches on the rendered HTML.",
+                },
+            },
+        },
+    ),
+    ToolSpec(
+        name="generate_html_presentation",
+        description=(
+            "Build a polished, 100% self-contained single-file 16:9 animated interactive HTML presentation / slide deck "
+            "using Optimus's standard GSAP Motion Studio template (Pfizer Digital Light & Dark mode with instant live toggle, "
+            "keyboard arrow/Space navigation, per-slide GSAP 3 timelines, KPI count-ups, animated bar charts, and workflow pulses — zero external CDNs). "
+            "Works EITHER from structured `slides` you provide OR automatically synthesized from an uploaded `source_file` (PDF/CSV/XLSX/JSON). "
+            "Call `browser_open` on the generated filename afterward to visually verify 0 console errors."
+        ),
+        kind="read",
+        source="Dashboard Studio",
+        parameters={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Output HTML filename (default: presentation.html)."},
+                "title": {"type": "string", "description": "Presentation title."},
+                "subtitle": {"type": "string", "description": "Short deck subtitle."},
+                "source_file": {
+                    "type": "string",
+                    "description": "Optional uploaded PDF, CSV, XLSX, or JSON filename in this session to auto-synthesize slides from when `slides` is omitted.",
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": ["light", "dark"],
+                    "description": "Initial visual theme (default: 'light'; users can always toggle Light/Dark live inside the deck).",
+                },
+                "accent_color": {"type": "string", "description": "Optional hex accent color (default: '#0000c9')."},
+                "slides": {
+                    "type": "array",
+                    "description": "Ordered list of slides (2-12 slides). Each slide supports eyebrow, title, subtitle, layout ('cover'|'metrics'|'chart'|'bullets'|'workflow'), metrics, bars, bullets, steps, meta, and callout.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "eyebrow": {"type": "string"},
+                            "title": {"type": "string"},
+                            "subtitle": {"type": "string"},
+                            "layout": {"type": "string", "enum": ["cover", "metrics", "chart", "bullets", "workflow", "comparison", "takeaway"]},
+                            "metrics": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "value": {"type": ["number", "string"]},
+                                        "prefix": {"type": "string"},
+                                        "suffix": {"type": "string"},
+                                        "detail": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "bars": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "value": {"type": "number"},
+                                        "suffix": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "bullets": {
+                                "type": "array",
+                                "items": {"type": ["object", "string"]},
+                            },
+                            "steps": {
+                                "type": "array",
+                                "items": {"type": ["object", "string"]},
+                            },
+                            "callout": {"type": "string"},
+                        },
+                    },
                 },
             },
         },
@@ -849,15 +1030,32 @@ def custom_tools_for_app(app: TeamApplication | None) -> dict[str, dict[str, Any
     }
 
 
+MEMORY_TOOLS = {
+    "init_task_plan",
+    "update_todo_step",
+    "update_session_context",
+    "read_session_memory",
+}
 FILE_TOOLS = {
     "write_session_file",
     "read_session_file",
     "list_session_files",
     "generate_html_dashboard",
     "update_html_dashboard",
+    "generate_html_presentation",
+    *MEMORY_TOOLS,
 }
-DASHBOARD_TOOLS = {"generate_html_dashboard", "update_html_dashboard"}
-BROWSER_TOOLS = {"browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_extract", "browser_close"}
+DASHBOARD_TOOLS = {"generate_html_dashboard", "update_html_dashboard", "generate_html_presentation"}
+BROWSER_TOOLS = {
+    "browser_open",
+    "browser_click",
+    "browser_type",
+    "browser_screenshot",
+    "browser_extract",
+    "browser_scroll",
+    "browser_query",
+    "browser_close",
+}
 CONFIG_TOOLS = {"config_onboard_team", "config_onboard_app", "config_offboard_app", "config_update_app"}
 ONBOARDING_SAFE_TOOLS = {"list_joinable_teams", "config_onboard_team", "config_request_join_team", "get_my_onboarding_status"}
 DQL_TOOLS = {"query_dynatrace_dql", "search_dynatrace_logs"}
@@ -1211,11 +1409,15 @@ async def execute_tool(
         if tool_name == "write_session_file":
             if ctx.conversation_id is None:
                 return {"error": "No active conversation workspace for saving files."}, None
+            out_fname = str(args["filename"])
+            raw_content = str(args["content"])
+            if out_fname.lower().endswith((".csv", ".tsv", ".md", ".html", ".htm", ".py", ".sql", ".yaml", ".yml")):
+                raw_content = _normalize_escaped_newlines(raw_content)
             saved = save_text_file(
                 session,
                 ctx.conversation_id,
-                str(args["filename"]),
-                str(args["content"]),
+                out_fname,
+                raw_content,
                 description=str(args.get("description") or "Generated by Prime"),
                 source="agent",
             )
@@ -1250,8 +1452,6 @@ async def execute_tool(
             if ctx.conversation_id is None:
                 return {"error": "No active conversation workspace for generating dashboards."}, None
             src_name = str(args.get("source_file") or "").strip()
-            if not src_name:
-                return {"error": "Provide `source_file` (the uploaded CSV, XLSX, or JSON filename)."}, None
             out_name = str(args.get("filename") or "dashboard.html").strip() or "dashboard.html"
             if not out_name.lower().endswith((".html", ".htm")):
                 out_name = f"{out_name}.html"
@@ -1259,14 +1459,20 @@ async def execute_tool(
 
             out_name = sanitize_filename(out_name)
             workdir = conv_dir(ctx.conversation_id)
-            src_path = (workdir / sanitize_filename(src_name)).resolve()
-            if not src_path.exists():
-                # Fallback: pick first matching CSV/XLSX/JSON file in session dir
-                candidates = [p for p in workdir.iterdir() if p.is_file() and p.suffix.lower() in (".csv", ".xlsx", ".xlsm", ".json")]
-                if len(candidates) == 1:
-                    src_path = candidates[0]
+            src_path = (workdir / sanitize_filename(src_name)).resolve() if src_name else (workdir / "__missing__")
+            if not src_path.exists() or not src_path.is_file():
+                # Fallback: pick matching CSV/XLSX/JSON/PDF file in session dir (prefer uploaded PDF/XLSX/CSV)
+                candidates = [
+                    p for p in sorted(workdir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+                    if p.is_file() and p.suffix.lower() in (".csv", ".xlsx", ".xlsm", ".json", ".pdf")
+                ]
+                if candidates:
+                    # Try stem match first (e.g. model passed Report.csv when Report.pdf was uploaded!)
+                    req_stem = Path(src_name).stem.lower() if src_name else ""
+                    matched = next((p for p in candidates if p.stem.lower() == req_stem), None) if req_stem else None
+                    src_path = matched or candidates[0]
                 else:
-                    return {"error": f"Source file '{src_name}' not found in this session. Upload or attach a CSV, XLSX, or JSON file first."}, None
+                    return {"error": f"Source file '{src_name}' not found in this session. Upload or attach a CSV, XLSX, JSON, or PDF file first."}, None
             insights_arg = args.get("insights")
             insights_list = [str(x) for x in insights_arg] if isinstance(insights_arg, list) else []
             charts_arg = args.get("charts")
@@ -1279,6 +1485,7 @@ async def execute_tool(
                 charts=charts_list,
                 table_filters=bool(args.get("table_filters", False)),
                 theme=str(args.get("theme") or "light"),
+                style=str(args.get("style") or ""),
                 accent_color=str(args.get("accent_color") or "#0000c9"),
                 workdir=workdir,
                 html_filename=out_name,
@@ -1365,6 +1572,70 @@ async def execute_tool(
                 "next_step": f"Call browser_open(url='{saved['filename']}') to visually verify the updated dashboard and confirm 0 console errors.",
             }, artifact
 
+        if tool_name == "generate_html_presentation":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace for generating presentations."}, None
+            from .file_store import sanitize_filename
+            from .presentation_builder import build_animated_html_presentation
+
+            out_name = str(args.get("filename") or "presentation.html").strip() or "presentation.html"
+            if not out_name.lower().endswith((".html", ".htm")):
+                out_name = f"{out_name}.html"
+            out_name = sanitize_filename(out_name)
+
+            workdir = conv_dir(ctx.conversation_id)
+            src_name = str(args.get("source_file") or "").strip()
+            src_path: Path | None = None
+            if src_name:
+                cand = (workdir / sanitize_filename(src_name)).resolve()
+                if cand.exists() and cand.is_file():
+                    src_path = cand
+            slides_arg = args.get("slides")
+            slides_list = slides_arg if isinstance(slides_arg, list) and slides_arg else None
+            if src_path is None and slides_list is None:
+                candidates = [
+                    p for p in sorted(workdir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+                    if p.is_file() and p.suffix.lower() in (".pdf", ".csv", ".xlsx", ".xlsm", ".json")
+                ]
+                if candidates:
+                    src_path = candidates[0]
+
+            html_text, meta = build_animated_html_presentation(
+                title=str(args.get("title") or ""),
+                subtitle=str(args.get("subtitle") or ""),
+                slides=slides_list,
+                source_path=src_path,
+                theme=str(args.get("theme") or "light"),
+                accent_color=str(args.get("accent_color") or "#0000c9"),
+            )
+            saved = save_text_file(
+                session,
+                ctx.conversation_id,
+                out_name,
+                html_text,
+                description=f"Animated interactive HTML presentation ({meta['title']} · {meta['slide_count']} slides)",
+                source="agent",
+            )
+            artifact = {
+                "kind": "html_preview",
+                "title": saved["filename"],
+                "data": {
+                    "file": saved,
+                    "filename": saved["filename"],
+                    "verified": False,
+                    "revision": iso_utc(utcnow()),
+                    "slide_count": meta.get("slide_count", 0),
+                    "theme": meta.get("theme", "light"),
+                },
+            }
+            return {
+                "status": "presentation_generated",
+                "filename": saved["filename"],
+                "file": saved,
+                "metadata": meta,
+                "next_step": f"Call browser_open(url='{saved['filename']}') to visually verify the presentation and confirm 0 console errors.",
+            }, artifact
+
         # --- Antigravity-style Browser Use Tools ---
         if tool_name == "browser_open":
             if ctx.conversation_id is None:
@@ -1408,10 +1679,76 @@ async def execute_tool(
             data = await get_browser_engine().extract(ctx.conversation_id, str(args.get("selector") or ""))
             return data, None
 
+        if tool_name == "browser_scroll":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation for browser session."}, None
+            return await get_browser_engine().scroll(
+                session,
+                ctx.conversation_id,
+                direction=str(args.get("direction") or "down"),
+                pixels=int(args.get("pixels") or 900),
+            )
+
+        if tool_name == "browser_query":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation for browser session."}, None
+            data = await get_browser_engine().query_dom(
+                ctx.conversation_id,
+                query=str(args.get("query") or ""),
+                include_prices=bool(args.get("include_prices", True)),
+                include_links=bool(args.get("include_links", True)),
+                limit=int(args.get("limit") or 30),
+            )
+            return data, None
+
         if tool_name == "browser_close":
             if ctx.conversation_id is None:
                 return {"closed": False}, None
             return await get_browser_engine().close(ctx.conversation_id), None
+
+        # --- Session Working Memory & Goal-Driven TODO.md Tools ---
+        if tool_name == "init_task_plan":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace."}, None
+            steps_arg = args.get("steps")
+            steps_list = [str(x) for x in steps_arg] if isinstance(steps_arg, list) else []
+            res = init_task_plan(
+                session,
+                ctx.conversation_id,
+                goal=str(args.get("goal") or ""),
+                steps=steps_list,
+                success_criteria=str(args.get("success_criteria") or ""),
+                notes=str(args.get("notes") or ""),
+            )
+            return res, None
+
+        if tool_name == "update_todo_step":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace."}, None
+            res = update_todo_step(
+                session,
+                ctx.conversation_id,
+                step_number=int(args.get("step_number") or 1),
+                status=str(args.get("status") or "done"),
+                evidence=str(args.get("evidence") or ""),
+            )
+            return res, None
+
+        if tool_name == "update_session_context":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace."}, None
+            res = append_session_context(
+                session,
+                ctx.conversation_id,
+                heading=str(args.get("heading") or "Finding"),
+                content=str(args.get("content") or ""),
+            )
+            return res, None
+
+        if tool_name == "read_session_memory":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace."}, None
+            return read_session_memory(ctx.conversation_id), None
 
         # --- Dynatrace Grail DQL & Log Search (Analyzer Agent) ---
         if tool_name == "query_dynatrace_dql":

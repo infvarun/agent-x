@@ -2435,7 +2435,7 @@ def test_first_comer_guardrails_global_guide_xlsx_sandbox_and_playwright_html(cl
         assert '"line"' in updated_html
         assert '"tableFilters": true' in updated_html
         assert "tbl-filter-row" in updated_html
-        assert "#0b1120" in updated_html
+        assert 'data-theme="dark"' in updated_html and "#070b18" in updated_html
         assert "MTTR lowest in North America" in updated_html
 
         # Local-only lock: external & intranet URLs are HARD-BLOCKED for First-Comers!
@@ -2465,6 +2465,508 @@ def test_first_comer_guardrails_global_guide_xlsx_sandbox_and_playwright_html(cl
         assert b2_res.get("console_errors") == []
         assert "Trend (Line Graph)" in b2_res.get("visible_text_excerpt", "")
         assert b2_art is not None and b2_art["kind"] == "browser_frame"
+
+
+def test_pdf_infographic_dashboard_escaped_csv_and_admin_model_routing(client):
+    import asyncio
+    from pathlib import Path
+    from sqlmodel import select
+    from app.harness.file_store import read_text_file
+    from app.harness.model_routing import resolve_task_model
+    from app.harness.tools import ToolContext, execute_tool
+    from app.models import User
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+    sam = _login(c, "sam.taylor@pfizer.com")
+
+    # 1. Admin Model Routing API: non-admin rejected (403), Admin can read & save capability routes
+    assert c.get("/api/admin/model-routing", headers=sam).status_code == 403
+    r_init = c.get("/api/admin/model-routing", headers=admin)
+    assert r_init.status_code == 200
+    slot_keys = {s["key"] for s in r_init.json()["slots"]}
+    assert {"pdf_model", "dashboard_model", "vision_model", "code_model"}.issubset(slot_keys)
+
+    r_upd = c.patch(
+        "/api/admin/model-routing",
+        json={
+            "routes": {
+                "pdf_model": "gemini/gemini-2.5-pro",
+                "dashboard_model": "pfizer-mule/claude-sonnet-4-5",
+                "vision_model": "ollama/gemma3:4b",
+                "code_model": "ollama/qwen2.5-coder:7b",
+            }
+        },
+        headers=admin,
+    )
+    assert r_upd.status_code == 200
+    assert r_upd.json()["routes"]["pdf_model"] == "gemini/gemini-2.5-pro"
+
+    with Session(db_mod.engine) as s:
+        # When gemini provider is enabled, PDF attachment routes to gemini/gemini-2.5-pro
+        m_pdf, slot_pdf = resolve_task_model(
+            s,
+            agent_default_model="",
+            requested_model="ollama/qwen3:8b",
+            fallback_default="ollama/qwen3:8b",
+            prompt_text="Create infographic dashboard",
+            attachments=[{"filename": "Site_Summary_Report.pdf", "mime_type": "application/pdf"}],
+            enabled_provider_ids={"ollama", "gemini"},
+        )
+        assert m_pdf == "gemini/gemini-2.5-pro"
+        assert slot_pdf == "pdf_model"
+
+        # When gemini provider is disabled, gracefully falls back to default (never breaks!)
+        m_fb, slot_fb = resolve_task_model(
+            s,
+            agent_default_model="",
+            requested_model="ollama/qwen3:8b",
+            fallback_default="ollama/qwen3:8b",
+            prompt_text="Summarize this PDF",
+            attachments=[{"filename": "Site_Summary_Report.pdf", "mime_type": "application/pdf"}],
+            enabled_provider_ids={"ollama"},
+        )
+        assert m_fb == "ollama/qwen3:8b"
+        assert slot_fb == "default"
+
+        # Code/SQL prompt routes to ollama/qwen2.5-coder:7b when ollama is enabled
+        m_code, slot_code = resolve_task_model(
+            s,
+            agent_default_model="",
+            requested_model="ollama/qwen3:8b",
+            fallback_default="ollama/qwen3:8b",
+            prompt_text="Write a PostgreSQL CTE window function SQL query",
+            attachments=[],
+            enabled_provider_ids={"ollama"},
+        )
+        assert m_code == "ollama/qwen2.5-coder:7b"
+        assert slot_code == "code_model"
+
+    # 2. Double-escaped `\n` CSV recovery in write_session_file + generate_html_dashboard
+    conv = c.post("/api/conversations", json={"title": "PDF Infographic Test"}, headers=sam).json()
+    with Session(db_mod.engine) as s:
+        sam_user = s.exec(select(User).where(User.email == "sam.taylor@pfizer.com")).first()
+        assert sam_user is not None
+        fc_ctx = ToolContext(user=sam_user, team=None, app=None, conversation_id=conv["id"], is_first_comer=True)
+
+        esc_csv = r'Region,Availability_Pct,MTTR_Mins\nNorth America,99.95,14\nEurope,99.91,21\nAPAC,99.97,11'
+        w_csv, _ = asyncio.run(
+            execute_tool(s, fc_ctx, "write_session_file", {"filename": "escaped.csv", "content": esc_csv})
+        )
+        assert w_csv["status"] == "file_written"
+        assert "\n" in read_text_file(conv["id"], "escaped.csv")
+
+        g_csv, g_csv_art = asyncio.run(
+            execute_tool(s, fc_ctx, "generate_html_dashboard", {"source_file": "escaped.csv", "filename": "esc-dash.html"})
+        )
+        assert g_csv["status"] == "dashboard_generated"
+        assert g_csv["metadata"]["row_count"] == 3
+        assert g_csv_art is not None and g_csv_art["kind"] == "html_preview"
+
+        # 3. Native PDF Infographic Dashboard generation (if real sample PDF exists, or synthetic minimal PDF)
+        real_pdf = Path(__file__).resolve().parents[1] / "workspace_files" / "conv_55" / "Site_Summary_Report.pdf"
+        if real_pdf.exists():
+            pdf_bytes = real_pdf.read_bytes()
+        else:
+            # Minimal valid 1-page PDF with text content
+            stream = b"BT /F1 12 Tf 50 700 Td (Study Code: B0000000) Tj 0 -20 Td (Kit Status Discrete Bulk Total) Tj 0 -20 Td (AVAILABLE 12 4 16) Tj 0 -20 Td (DISPENSED 8 2 10) Tj ET"
+            pdf_bytes = (
+                b"%PDF-1.4\n"
+                b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+                b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+                b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n"
+                + f"4 0 obj<< /Length {len(stream)} >>stream\n".encode()
+                + stream
+                + b"\nendstream endobj\n"
+                b"5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n"
+                b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000241 00000 n \n0000000400 00000 n \n"
+                b"trailer<< /Size 6 /Root 1 0 R >>\nstartxref\n460\n%%EOF"
+            )
+
+        up = c.post(
+            f"/api/conversations/{conv['id']}/attachments",
+            files=[("files", ("Site_Summary_Report.pdf", pdf_bytes, "application/pdf"))],
+            headers=sam,
+        )
+        assert up.status_code == 201
+
+        g_pdf, g_pdf_art = asyncio.run(
+            execute_tool(
+                s,
+                fc_ctx,
+                "generate_html_dashboard",
+                {"source_file": "Site_Summary_Report.pdf", "filename": "pdf-infographic.html", "style": "infographic"},
+            )
+        )
+        assert g_pdf["status"] == "dashboard_generated"
+        assert g_pdf["metadata"]["style"] == "infographic"
+        assert g_pdf["metadata"]["row_count"] >= 2
+        assert g_pdf_art is not None and g_pdf_art["kind"] == "html_preview"
+        pdf_html = read_text_file(conv["id"], "pdf-infographic.html")
+        assert "is-infographic" in pdf_html
+        assert "OPTIMUS ANIMATED INFOGRAPHIC STUDIO" in pdf_html
+        assert "B0000000" in pdf_html
+
+
+def test_session_memory_todo_unique_folders_and_48h_cleanup(client, tmp_path: Path):
+    import asyncio
+    import os
+    import time
+    from sqlmodel import select
+    from app.harness.copilot_sdk_runtime import _looks_like_premature_giveup
+    from app.harness.file_store import conv_dir, read_text_file
+    from app.harness.session_cleanup import cleanup_expired_session_folders
+    from app.harness.tools import ToolContext, execute_tool
+    from app.models import User
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+    maya = _login(c, "maya.chen@pfizer.com")
+
+    # 1. Creating a conversation allocates a unique per-user temporary server folder (`u{uid}_s{cid}_{token}`)
+    conv = c.post("/api/conversations", json={"title": "Apple Watch Price Search"}, headers=maya).json()
+    folder_name = conv["workspace_folder"]
+    assert folder_name.startswith(f"u") and f"_s{conv['id']}_" in folder_name
+    assert conv_dir(conv["id"]).name == folder_name
+
+    # 2. Session memory tools: init_task_plan -> TODO.md & context.md, update_todo_step -> marks [x] & logs evidence
+    with Session(db_mod.engine) as s:
+        maya_user = s.exec(select(User).where(User.email == "maya.chen@pfizer.com")).first()
+        assert maya_user is not None
+        ctx = ToolContext(user=maya_user, team=None, app=None, conversation_id=conv["id"], is_first_comer=False)
+
+        plan_res, _ = asyncio.run(
+            execute_tool(
+                s,
+                ctx,
+                "init_task_plan",
+                {
+                    "goal": "Find the cheapest Apple Watch with exact price and URL",
+                    "steps": [
+                        "Open Apple Store accessories page and inspect links",
+                        "Navigate to Apple Watch lineup and extract all live model prices",
+                        "Compare prices and identify the cheapest watch",
+                    ],
+                    "success_criteria": "Exact model name, dollar price, and direct URL verified live",
+                },
+            )
+        )
+        assert plan_res["status"] == "plan_initialized"
+        assert plan_res["total_steps"] == 3
+        assert plan_res["remaining_steps"] == 3
+        assert "- [ ] 1. Open Apple Store accessories page" in read_text_file(conv["id"], "TODO.md")
+        assert "Find the cheapest Apple Watch" in read_text_file(conv["id"], "context.md")
+
+        s1, _ = asyncio.run(
+            execute_tool(
+                s,
+                ctx,
+                "update_todo_step",
+                {"step_number": 1, "status": "done", "evidence": "Found Watch store link /shop/buy-watch"},
+            )
+        )
+        assert s1["completed"] == 1
+        assert s1["remaining"] == 2
+        assert s1["all_done"] is False
+        assert "- [x] 1." in read_text_file(conv["id"], "TODO.md")
+        assert "/shop/buy-watch" in read_text_file(conv["id"], "context.md")
+
+        asyncio.run(
+            execute_tool(
+                s,
+                ctx,
+                "update_session_context",
+                {"heading": "Live Watch Prices", "content": "Apple Watch SE: $249; Series 10: $399; Ultra 2: $799"},
+            )
+        )
+        assert "$249" in read_text_file(conv["id"], "context.md")
+
+        asyncio.run(execute_tool(s, ctx, "update_todo_step", {"step_number": 2, "status": "done", "evidence": "Extracted SE $249, Series $399"}))
+        s3, _ = asyncio.run(execute_tool(s, ctx, "update_todo_step", {"step_number": 3, "status": "done", "evidence": "Cheapest is SE at $249"}))
+        assert s3["all_done"] is True
+        assert s3["remaining"] == 0
+
+    # 3. Premature give-up detector catches lazy 1-step responses and accepts real grounded price comparisons
+    lazy_reply = "The Apple Store accessories page is now open. The cheapest Apple Watch depends on current promotions, but you can check the specific product pages."
+    assert _looks_like_premature_giveup(
+        lazy_reply,
+        [{"tool": "browser_open", "status": "ok"}],
+        "go to https://www.apple.com/shop/accessories/all and find cheapest watch",
+    ) is True
+    good_reply = "The cheapest Apple Watch is Apple Watch SE starting at $249 (compared to Series 10 at $399 and Ultra 2 at $799)."
+    assert _looks_like_premature_giveup(
+        good_reply,
+        [{"tool": "browser_open"}, {"tool": "browser_query"}, {"tool": "browser_open"}],
+        "go to https://www.apple.com/shop/accessories/all and find cheapest watch",
+    ) is False
+
+    # 4. 48-hour session folder cleanup deletes expired (>48h) folders and preserves active (<48h) folders
+    ws_test = tmp_path / "cleanup_ws"
+    old_dir = ws_test / "u4_s10_deadbeef"
+    fresh_dir = ws_test / "u4_s11_cafebabe"
+    old_dir.mkdir(parents=True)
+    fresh_dir.mkdir(parents=True)
+    old_ctx = old_dir / "context.md"
+    fresh_ctx = fresh_dir / "context.md"
+    old_ctx.write_text("old session", encoding="utf-8")
+    fresh_ctx.write_text("active session", encoding="utf-8")
+
+    # Backdate old_dir and its file to 50 hours ago (> 48h TTL)
+    old_ts = time.time() - (50 * 3600)
+    os.utime(old_ctx, (old_ts, old_ts))
+    os.utime(old_dir, (old_ts, old_ts))
+
+    res = cleanup_expired_session_folders(ttl_hours=48, root=ws_test)
+    assert res["removed_count"] == 1
+    assert res["kept_count"] == 1
+    assert "u4_s10_deadbeef" in res["removed_folders"]
+    assert not old_dir.exists()
+    assert fresh_dir.exists()
+
+    # Admin cleanup status & manual trigger APIs
+    assert c.get("/api/admin/session-cleanup", headers=maya).status_code == 403
+    st = c.get("/api/admin/session-cleanup", headers=admin)
+    assert st.status_code == 200
+    assert st.json()["ttl_hours"] == 48
+    run_res = c.post("/api/admin/session-cleanup/run?dry_run=true", headers=admin)
+    assert run_res.status_code == 200
+    assert run_res.json()["dry_run"] is True
+
+
+def test_config_copilot_memory_todo_sse_and_sdk_coverage(client, tmp_path: Path):
+    """Verify Config Copilot has TODO/memory tools, emits todo_update & activity SSE, and 48h cleanup covers u*_cfg* & skill_gen_*."""
+    import os
+    import time
+    from app.harness.config_copilot import CONFIG_TOOLS
+    from app.harness.session_cleanup import cleanup_expired_session_folders
+
+    c, reg = client
+    headers = _login(c, "maya.chen@pfizer.com")
+
+    # 1. Config Copilot exposes all 4 session memory & planning tools alongside canvas tools
+    tool_names = {t["function"]["name"] for t in CONFIG_TOOLS}
+    assert {"init_task_plan", "update_todo_step", "update_session_context", "read_session_memory"}.issubset(tool_names)
+
+    # 2. Streaming Config Copilot turn invokes init_task_plan -> create_environment -> update_todo_step
+    #    and emits live `activity` and `todo_update` SSE events!
+    step_counter = {"n": 0}
+
+    async def fake_stream(model_ref, messages, tools=None):
+        step_counter["n"] += 1
+        if step_counter["n"] == 1:
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "cfg_plan_1",
+                        "type": "function",
+                        "function": {
+                            "name": "init_task_plan",
+                            "arguments": json.dumps({
+                                "goal": "Create QA environment on canvas",
+                                "steps": ["Create QA environment", "Record confirmation in memory"],
+                            }),
+                        },
+                    }
+                ],
+            }
+        elif step_counter["n"] == 2:
+            yield {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "cfg_env_1",
+                        "type": "function",
+                        "function": {
+                            "name": "create_environment",
+                            "arguments": json.dumps({"name": "QA"}),
+                        },
+                    },
+                    {
+                        "id": "cfg_done_1",
+                        "type": "function",
+                        "function": {
+                            "name": "update_todo_step",
+                            "arguments": json.dumps({"step_number": 1, "status": "done", "evidence": "Created QA env"}),
+                        },
+                    },
+                    {
+                        "id": "cfg_done_2",
+                        "type": "function",
+                        "function": {
+                            "name": "update_todo_step",
+                            "arguments": json.dumps({"step_number": 2, "status": "done", "evidence": "Verified live"}),
+                        },
+                    },
+                ],
+            }
+        else:
+            yield {"type": "token", "text": "Created the QA environment and updated your live canvas."}
+
+    orig = reg.stream_chat
+    reg.stream_chat = fake_stream  # type: ignore[method-assign]
+    try:
+        r = c.post(
+            "/api/apps/1/config-copilot",
+            json={"prompt": "Create a QA environment", "environment": "Production"},
+            headers=headers,
+        )
+    finally:
+        reg.stream_chat = orig  # type: ignore[method-assign]
+
+    assert r.status_code == 200
+    events = _parse_sse(r.text)
+    activity_events = [d for name, d in events if name == "activity"]
+    todo_events = [d for name, d in events if name == "todo_update"]
+    done_events = [d for name, d in events if name == "done"]
+
+    assert len(activity_events) >= 3
+    assert all("activity" in ev for ev in activity_events)
+    assert len(todo_events) >= 2
+    assert todo_events[-1]["todo"]["completed"] == 2
+    assert todo_events[-1]["todo"]["remaining"] == 0
+    assert done_events and done_events[-1]["todo"]["total"] == 2
+
+    # 3. 48-hour session cleanup covers u*_cfg* and skill_gen_* temporary workspaces
+    ws = tmp_path / "cfg_cleanup_ws"
+    old_cfg = ws / "u2_cfg1_abcd1234"
+    old_sk = ws / "skill_gen_sre_9988aabb"
+    fresh_cfg = ws / "u2_cfg1_fresh999"
+    for d in (old_cfg, old_sk, fresh_cfg):
+        d.mkdir(parents=True)
+        (d / "context.md").write_text("ctx", encoding="utf-8")
+    old_ts = time.time() - (50 * 3600)
+    for d in (old_cfg, old_sk):
+        os.utime(d / "context.md", (old_ts, old_ts))
+        os.utime(d, (old_ts, old_ts))
+
+    cleaned = cleanup_expired_session_folders(ttl_hours=48, root=ws)
+    assert cleaned["removed_count"] == 2
+    assert cleaned["kept_count"] == 1
+    assert set(cleaned["removed_folders"]) == {"u2_cfg1_abcd1234", "skill_gen_sre_9988aabb"}
+    assert fresh_cfg.exists()
+
+
+def test_gsap_motion_studio_skill_dark_mode_and_presentation_builder(client):
+    """Verify standard GSAP Motion Studio skill, offline GSAP inlining, Light/Dark dashboard & 16:9 presentation."""
+    import asyncio
+    from app.harness.file_store import read_text_file, save_text_file
+    from app.harness.tools import ToolContext, execute_tool
+    from app.models import User
+    from sqlmodel import select
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+
+    # 1. Standard `gsap-motion-studio` global skill is seeded in Skills Studio with Optimus Light & Dark templates
+    skills = c.get("/api/skills", headers=admin).json()
+    gsap_skill = next((sk for sk in skills if sk["slug"] == "gsap-motion-studio"), None)
+    assert gsap_skill is not None
+    assert gsap_skill["scope"] == "global"
+    assert gsap_skill["enabled"] is True
+
+    detail = c.get(f"/api/skills/{gsap_skill['id']}", headers=admin).json()
+    file_map = {f["path"]: f["content"] for f in detail["files"]}
+    assert "SKILL.md" in file_map
+    assert "references/optimus-design-tokens.md" in file_map
+    assert "references/patterns.md" in file_map
+    assert "assets/template.html" in file_map
+    assert "assets/presentation-template.html" in file_map
+    assert '[data-theme="dark"]' in file_map["assets/template.html"]
+    assert "#0000c9" in file_map["assets/template.html"]
+    assert "<!-- OPTIMUS_GSAP_INLINE -->" in file_map["assets/presentation-template.html"]
+
+    # 2. Create conversation & verify automatic offline GSAP 3 inlining on custom HTML save
+    conv = c.post("/api/conversations", json={"title": "GSAP Studio Test"}, headers=admin).json()
+    with Session(db_mod.engine) as s:
+        u = s.exec(select(User).where(User.email == "jordan.lee@pfizer.com")).first()
+        assert u is not None
+        save_text_file(
+            s,
+            conv["id"],
+            "custom_motion.html",
+            '<!doctype html><html><body><div class="box">Hi</div><script src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"></script><script>gsap.to(".box",{x:10});</script></body></html>',
+        )
+        saved_custom = read_text_file(conv["id"], "custom_motion.html")
+        assert "cdn.jsdelivr.net" not in saved_custom
+        assert "Vendored GSAP 3.12.7" in saved_custom
+
+        # 3. Generate upgraded GSAP dashboard (with Light/Dark toggle) + 16:9 Presentation & verify in Playwright
+        save_text_file(
+            s,
+            conv["id"],
+            "ops_metrics.csv",
+            "Region,Service,Availability_Pct,MTTR_Mins\nNorth America,Order Portal,99.97,14\nEurope,Analytics Hub,99.91,21\nAPAC,Identity Gateway,99.98,11\n",
+            source="upload",
+        )
+        ctx = ToolContext(user=u, team=None, app=None, conversation_id=conv["id"], is_first_comer=True)
+
+        async def _build_and_verify():
+            d_res, d_art = await execute_tool(
+                s,
+                ctx,
+                "generate_html_dashboard",
+                {"source_file": "ops_metrics.csv", "filename": "gsap_dash.html", "theme": "dark", "style": "infographic"},
+            )
+            assert d_res["status"] == "dashboard_generated"
+            assert d_art and d_art["kind"] == "html_preview"
+            dash_html = read_text_file(conv["id"], "gsap_dash.html", max_chars=200000)
+            assert 'data-theme="dark"' in dash_html
+            assert 'id="themeToggleBtn"' in dash_html
+            assert "Vendored GSAP 3.12.7" in dash_html
+
+            b1, _ = await execute_tool(s, ctx, "browser_open", {"url": "gsap_dash.html"})
+            assert b1.get("console_errors") == []
+            assert b1.get("failed_requests") == []
+
+            p_res, p_art = await execute_tool(
+                s,
+                ctx,
+                "generate_html_presentation",
+                {"filename": "exec_deck.html", "title": "Pfizer Q3 Operations Briefing", "source_file": "ops_metrics.csv", "theme": "dark"},
+            )
+            assert p_res["status"] == "presentation_generated"
+            assert p_res["metadata"]["slide_count"] >= 4
+            assert p_art and p_art["kind"] == "html_preview"
+            pres_html = read_text_file(conv["id"], "exec_deck.html", max_chars=200000)
+            assert 'data-theme="dark"' in pres_html
+            assert "Vendored GSAP 3.12.7" in pres_html
+            assert 'id="themeBtn"' in pres_html
+
+            b2, _ = await execute_tool(s, ctx, "browser_open", {"url": "exec_deck.html"})
+            assert b2.get("console_errors") == []
+            assert b2.get("failed_requests") == []
+
+            # Duplicate prefix/value guard: LLM echoing '99.97%' in prefix never renders '99.97%99.97%'
+            p_dedup, _ = await execute_tool(
+                s,
+                ctx,
+                "generate_html_presentation",
+                {
+                    "filename": "dedup_deck.html",
+                    "title": "Dedup Check",
+                    "slides": [
+                        {
+                            "title": "KPIs",
+                            "layout": "metrics",
+                            "metrics": [
+                                {"label": "SLA", "value": 99.97, "prefix": "99.97%", "suffix": "%"},
+                                {"label": "MTTR", "value": 18.0, "prefix": "18", "suffix": "min"},
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert p_dedup["status"] == "presentation_generated"
+            dedup_html = read_text_file(conv["id"], "dedup_deck.html", max_chars=200000)
+            assert '"prefix": ""' in dedup_html
+            assert '"suffix": " min"' in dedup_html
+
+        asyncio.run(_build_and_verify())
+
+
+
+
 
 
 

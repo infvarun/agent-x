@@ -20,13 +20,16 @@ import type {
   SqlResultData,
   Team,
   TeamApp,
+  TodoPlanState,
   ToolTraceItem,
   User,
 } from "../types";
 import { Composer } from "../components/Composer";
+import { HomeAmbientBackdrop } from "../components/HomeAmbientBackdrop";
 import { HtmlPreviewPane } from "../components/HtmlPreviewPane";
 import { Icon } from "../components/Icons";
 import { Modal } from "../components/Modal";
+import { setMascotWorking } from "../lib/mascotBus";
 
 const SAMPLE_SLA_CSV = `Quarter,Region,Service,Availability_Pct,MTTR_Mins,Incidents_P1,Incidents_P2,SLA_Target_Pct,CSAT_Score
 Q1 2026,North America,Order Portal,99.94,18,1,5,99.90,4.7
@@ -53,6 +56,7 @@ import {
   BrowserFrameViewer,
   buildStandaloneHtmlReport,
   CopilotActivityTimeline,
+  CopilotTodoCard,
   DqlResultCard,
   SessionFileRow,
   SqlResultCard,
@@ -261,6 +265,7 @@ function PrimeTurnCard({
   mode,
   model,
   activities,
+  todo,
   toolTrace,
   artifacts,
   actions,
@@ -277,6 +282,7 @@ function PrimeTurnCard({
   mode: CopilotMode;
   model: string;
   activities: AgentActivityItem[];
+  todo?: TodoPlanState | null;
   toolTrace: ToolTraceItem[];
   artifacts: Artifact[];
   actions: PendingAction[];
@@ -402,6 +408,7 @@ function PrimeTurnCard({
             </div>
           ) : null}
 
+          <CopilotTodoCard todo={todo} streaming={streaming} />
           <CopilotActivityTimeline activities={activities} streaming={streaming} agentName="Prime" />
 
           {actions.map((act) => (
@@ -540,6 +547,7 @@ export function HomeView({
   const [streamText, setStreamText] = useState("");
   const [liveTools, setLiveTools] = useState<ToolTraceItem[]>([]);
   const [liveActivities, setLiveActivities] = useState<AgentActivityItem[]>([]);
+  const [liveTodo, setLiveTodo] = useState<TodoPlanState | null>(null);
   const [liveArtifacts, setLiveArtifacts] = useState<Artifact[]>([]);
   const [liveActions, setLiveActions] = useState<PendingAction[]>([]);
   const [liveSessionPerms, setLiveSessionPerms] = useState<string[]>([]);
@@ -594,6 +602,11 @@ export function HomeView({
   }, [isChatOpen, detail?.messages.length, streamText, liveActivities.length, liveActions.length]);
 
   useEffect(() => {
+    setMascotWorking("home", streaming);
+    return () => setMascotWorking("home", false);
+  }, [streaming]);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
@@ -608,6 +621,7 @@ export function HomeView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
     setLiveActions([]);
     setLiveSessionPerms([]);
@@ -635,6 +649,8 @@ export function HomeView({
       setStreamText(String(data.text ?? ""));
     } else if (event === "activity" && data.activity) {
       setLiveActivities((prev) => [...prev, data.activity as AgentActivityItem]);
+    } else if (event === "todo_update" && data.todo) {
+      setLiveTodo(data.todo as TodoPlanState);
     } else if (event === "tool_start") {
       setLiveTools((prev) => [
         ...prev,
@@ -713,6 +729,9 @@ export function HomeView({
         );
       }
     } else if (event === "done") {
+      if (data.todo) {
+        setLiveTodo(data.todo as TodoPlanState);
+      }
       if (Array.isArray(data.session_permissions)) {
         setLiveSessionPerms(data.session_permissions as string[]);
       }
@@ -735,6 +754,7 @@ export function HomeView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
     setLiveActions([]);
 
@@ -792,6 +812,7 @@ export function HomeView({
     setStreamText("");
     setLiveTools([]);
     setLiveActivities([]);
+    setLiveTodo(null);
     setLiveArtifacts([]);
 
     const controller = new AbortController();
@@ -951,6 +972,7 @@ export function HomeView({
 
   return (
     <main className={`home-page dot-canvas${isChatOpen ? " is-chat-open" : ""}`}>
+      {!showSplitStudio ? <HomeAmbientBackdrop subtle={isChatOpen} /> : null}
       {!isChatOpen ? (
         <div className="home-container home-idle-stage">
           {/* Standout Mascot Speech-Bubble Spotlight directly beneath centered navbar Mascot */}
@@ -1228,6 +1250,7 @@ export function HomeView({
                       mode={(isStreamingThis ? (liveMode ?? mode) : (meta.mode ?? p.userMsg.meta?.mode ?? mode)) as CopilotMode}
                       model={isStreamingThis ? model : (meta.model ?? p.userMsg.meta?.model ?? model)}
                       activities={isStreamingThis ? liveActivities : (meta.activities ?? [])}
+                      todo={isStreamingThis ? liveTodo : (meta.todo ?? null)}
                       toolTrace={isStreamingThis ? liveTools : (meta.tool_trace ?? [])}
                       artifacts={isStreamingThis ? liveArtifacts : (meta.artifacts ?? [])}
                       actions={isStreamingThis && liveActions.length ? liveActions : p.actions}
@@ -1252,6 +1275,7 @@ export function HomeView({
                     mode={liveMode ?? mode}
                     model={model}
                     activities={liveActivities}
+                    todo={liveTodo}
                     toolTrace={liveTools}
                     artifacts={liveArtifacts}
                     actions={liveActions}
@@ -1289,6 +1313,7 @@ export function HomeView({
             setLivePrompt(null);
             setStreamText("");
             setLiveActivities([]);
+            setLiveTodo(null);
             setLiveArtifacts([]);
             setLiveActions([]);
             setStreamError(null);
