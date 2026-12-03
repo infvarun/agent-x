@@ -2965,6 +2965,141 @@ def test_gsap_motion_studio_skill_dark_mode_and_presentation_builder(client):
         asyncio.run(_build_and_verify())
 
 
+def test_visualizer_agent_mermaid_gsap_and_no_default_md_file(client):
+    """Verify Visualizer Agent seeding, offline MermaidJS + GSAP solution visuals, and zero default .md auto-files."""
+    import asyncio
+    from sqlmodel import Session, select
+    from app import db as db_mod
+    from app.harness.copilot_sdk_runtime import _looks_like_meta_already_done
+    from app.harness.file_store import list_session_files, read_text_file
+    from app.harness.tools import ToolContext, execute_tool
+    from app.models import User
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+
+    # 1. Visualizer Agent is seeded as an inbuilt specialist in /api/agents
+    agents = c.get("/api/agents", headers=admin).json()
+    vis = next((a for a in agents if a["slug"] == "visualizer"), None)
+    assert vis is not None
+    assert vis["name"] == "Visualizer Agent"
+    assert "generate_solution_visual" in (vis.get("tools") or [])
+
+    # 2. Meta "already executed in previous round" detector catches empty continuation blurbs
+    assert _looks_like_meta_already_done(
+        "The task plan has already been fully executed in the previous round (Step 1-4 completed)."
+    )
+    assert not _looks_like_meta_already_done(
+        "### Root Cause Analysis for INC0012949\n\n- Response time spiked to 1840 ms due to Redis token cache eviction.\n" * 6
+    )
+
+    # 3. Generate both a MermaidJS Sequence Diagram and an Animated Infographic via generate_solution_visual
+    conv = c.post("/api/conversations", json={"title": "Visualizer Agent Test"}, headers=admin).json()
+    with Session(db_mod.engine) as s:
+        u = s.exec(select(User).where(User.email == "jordan.lee@pfizer.com")).first()
+        assert u is not None
+        # Fresh conversation has ZERO default .md files
+        assert list_session_files(s, conv["id"]) == []
+
+        ctx = ToolContext(user=u, team=None, app=None, conversation_id=conv["id"], is_first_comer=False)
+
+        async def _verify_visuals():
+            res_seq, art_seq = await execute_tool(
+                s,
+                ctx,
+                "generate_solution_visual",
+                {
+                    "filename": "inc-sequence.html",
+                    "visual_type": "sequence",
+                    "title": "INC0012949 Sign-In Failure Resolution Flow",
+                    "subtitle": "Correlated ServiceNow, Dynatrace & Runbook Remediation",
+                    "summary": "Redis token cache eviction triggered intermittent 503 sign-in errors on SERVICE-PSP-CHECKOUT.",
+                    "mermaid_code": (
+                        "sequenceDiagram\n"
+                        "    participant U as Patient Browser\n"
+                        "    participant GW as API Gateway\n"
+                        "    participant SSO as Auth Service\n"
+                        "    participant R as Redis Cache\n"
+                        "    U->>GW: POST /signin\n"
+                        "    GW->>SSO: Validate session token\n"
+                        "    SSO->>R: GET token_key\n"
+                        "    R-->>SSO: Cache miss (evicted)\n"
+                        "    SSO-->>U: 503 Retry after pool warm-up\n"
+                    ),
+                    "kpis": [
+                        {"label": "Peak Latency", "value": "1,840 ms", "detail": "SERVICE-PSP-CHECKOUT"},
+                        {"label": "Error Rate", "value": "6.8%", "detail": "Window: 14:10-14:40 UTC"},
+                        {"label": "Target MTTR", "value": "15 min", "detail": "Runbook mitigation"},
+                    ],
+                    "steps": [
+                        {"title": "Detect", "detail": "Dynatrace P-24108 flagged elevated failure rate", "badge": "Dynatrace"},
+                        {"title": "Correlate", "detail": "Linked INC0012949 to Redis eviction spike", "badge": "ServiceNow"},
+                        {"title": "Mitigate", "detail": "Scaled Redis pool and restored token TTL", "badge": "Runbook"},
+                    ],
+                    "highlights": [
+                        {"title": "Root Cause", "body": "Token cache eviction under peak login load caused 503 retries.", "tone": "cobalt"},
+                        {"title": "Validation", "body": "Failure rate returned below 0.2% after pool expansion.", "tone": "teal"},
+                    ],
+                    "takeaway": "Expand Redis memory headroom and enforce jittered TTL to prevent synchronized evictions.",
+                    "theme": "light",
+                },
+            )
+            assert res_seq["status"] == "visualization_generated"
+            assert res_seq["visual_type"] == "sequence"
+            assert art_seq and art_seq["kind"] == "html_preview"
+            assert (art_seq.get("data") or {}).get("category") == "visualization"
+
+            seq_html = read_text_file(conv["id"], "inc-sequence.html", max_chars=3000000)
+            assert "Vendored GSAP 3.12.7" in seq_html
+            assert "Vendored MermaidJS 11.4.1" in seq_html
+            assert "cdn.jsdelivr.net" not in seq_html
+            assert "sequenceDiagram" in seq_html
+            assert 'id="themeBtn"' in seq_html
+
+            b_seq, _ = await execute_tool(s, ctx, "browser_open", {"url": "inc-sequence.html"})
+            assert b_seq.get("console_errors") == []
+            assert b_seq.get("failed_requests") == []
+
+            res_info, art_info = await execute_tool(
+                s,
+                ctx,
+                "generate_solution_visual",
+                {
+                    "filename": "inc-infographic.html",
+                    "visual_type": "infographic",
+                    "title": "Checkout Reliability Infographic",
+                    "summary": "Executive summary of checkout optimization and observability gates.",
+                    "kpis": [
+                        {"label": "Availability", "value": "99.96%", "detail": "Post-fix"},
+                        {"label": "P95 Latency", "value": "210 ms", "detail": "-62% improvement"},
+                    ],
+                    "steps": [
+                        {"title": "Audit", "detail": "Inspect SQL & DQL logs"},
+                        {"title": "Optimize", "detail": "Add composite index & warm pool"},
+                        {"title": "Verify", "detail": "Confirm zero errors in staging"},
+                    ],
+                    "theme": "dark",
+                },
+            )
+            assert res_info["status"] == "visualization_generated"
+            assert res_info["visual_type"] == "infographic"
+            assert art_info and art_info["kind"] == "html_preview"
+
+            b_info, _ = await execute_tool(s, ctx, "browser_open", {"url": "inc-infographic.html"})
+            assert b_info.get("console_errors") == []
+            assert b_info.get("failed_requests") == []
+
+            # Confirm ONLY real solution files exist (NO operations-summary.md or plan.md)
+            filenames = [f["filename"] for f in list_session_files(s, conv["id"])]
+            assert "inc-sequence.html" in filenames
+            assert "inc-infographic.html" in filenames
+            assert "operations-summary.md" not in filenames
+            assert "plan.md" not in filenames
+
+        asyncio.run(_verify_visuals())
+
+
+
 
 
 

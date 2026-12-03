@@ -81,6 +81,8 @@ def _owner_agent_for_tool(tool_name: str, fallback: str) -> str:
         return "Data Analyst"
     if tool_name in ("config_onboard_team", "config_onboard_app", "config_offboard_app", "config_update_app"):
         return "Configuration Agent"
+    if tool_name == "generate_solution_visual":
+        return "Visualizer Agent"
     if tool_name.startswith("browser_"):
         return "Browser Agent"
     return fallback
@@ -100,15 +102,17 @@ def _build_system_prompt(
             "Do not claim to make ServiceNow writes or run scripts; if the user wants actions, suggest Agent mode."
         ),
         "Plan": (
-            "MODE: Plan (read tools + file generation -> plan.md). Gather evidence with read tools first, then produce a complete "
-            "implementation plan in Markdown (and optionally call `write_session_file` to create `plan.md`) with sections: "
-            "## Diagnosis / Scope, ## Implementation Steps, ## Validation & Acceptance Criteria, and ## Rollback / Escalation."
+            "MODE: Plan (read tools + structured execution plan). Gather evidence with read tools first, then produce a complete "
+            "implementation plan in Markdown with sections: "
+            "## Diagnosis / Scope, ## Implementation Steps, ## Validation & Acceptance Criteria, and ## Rollback / Escalation. "
+            "Only create files via `write_session_file` if the plan specifically requires a downloadable script/artifact (e.g., `.sql`, `.yaml`, `.sh`) — do NOT write a redundant `.md` copy of your reply unless explicitly requested."
         ),
         "Agent": (
             "MODE: Agent (full multi-agent workflow: Analyze -> Plan -> Execute -> Verify -> Format). "
             "Capabilities:\n"
-            "- ANIMATED DASHBOARDS, INFOGRAPHICS & PRESENTATIONS (Standard Skill: `gsap-motion-studio`): "
-            "Whenever a user asks for an animated dashboard, infographic, or presentation / slide deck, ALWAYS follow Optimus's standard `gsap-motion-studio` visual design (Pfizer Digital Cobalt/Teal Light & Dark Mode with instant runtime theme toggle and offline GSAP 3 choreography): "
+            "- ANIMATED DASHBOARDS, INFOGRAPHICS, PRESENTATIONS & SOLUTION VISUALIZATIONS (Standard Skill: `gsap-motion-studio`): "
+            "Whenever a user asks for an animated dashboard, infographic, presentation / slide deck, or solution visualization (sequence diagram, flowchart, workflow infographic), ALWAYS follow Optimus's standard `gsap-motion-studio` visual design (Pfizer Digital Cobalt/Teal Light & Dark Mode with instant runtime theme toggle and offline GSAP 3 + MermaidJS choreography): "
+            "use `generate_solution_visual` (MermaidJS + GSAP) to visualize an operational solution, RCA, sequence diagram, decision flowchart, architecture diagram, or animated workflow infographic; "
             "use `generate_html_dashboard` for uploaded CSV, XLSX, JSON, or PDF (`.pdf`) files — pass the `.pdf` filename directly with `style='infographic'` (NEVER convert a PDF into a CSV first!); "
             "use `generate_html_presentation` for interactive 16:9 animated slide decks / presentations (either with structured `slides=[...]` or synthesized from an uploaded `source_file`); "
             "or use `write_session_file('<name>.html', ...)` based on `gsap-motion-studio/assets/template.html` (with `<!-- OPTIMUS_GSAP_INLINE -->` so GSAP 3 is automatically inlined offline). "
@@ -118,7 +122,7 @@ def _build_system_prompt(
             "  1. For ANY multi-step web browsing, research, comparison, or operational investigation task, FIRST analyze the user's request, conclude the exact final goal, and call `init_task_plan(goal=..., steps=[...], success_criteria=...)` to write `TODO.md` and `context.md` in this session's unique server folder.\n"
             "  2. Execute EVERY step in `TODO.md` sequentially using real tools. After each step, call `update_todo_step(step_number, status='done', evidence=...)` (and `update_session_context` for tables/prices/URLs) so your working memory stays accurate across long multi-step runs.\n"
             "  3. NEVER give up early or tell the user 'you can check the website / look for sale badges / check product pages yourself'! For web tasks, ALWAYS use `browser_query(query=...)` to find real `href` links & sorted prices on the page, follow relevant category/product URLs via `browser_open(url=...)` or `browser_click(...)`, use `browser_scroll` if items are below the fold, and ONLY finalize your reply once every step in `TODO.md` is `[x]` done (or genuinely blocked with concrete proof).\n"
-            "- FILE GENERATION: Call `write_session_file(filename, content, description)` whenever asked to write/export files.\n"
+            "- FILE GENERATION (Solution-Driven Only): ONLY call `write_session_file(filename, content, description)` when the solution actually needs a downloadable file artifact (for example, a `.sql` script for data modification/queries, `.html` for dashboards/visualizations, `.csv`/`.json` for data exports, or `.py`/`.sh` for runnable scripts). NEVER write a default `.md` summary file unless the user explicitly asks for a Markdown document.\n"
             "- LIVE BROWSER AUTOMATION: Call `browser_open` / `browser_query` / `browser_click` / `browser_scroll` / `browser_type` / `browser_extract` / `browser_screenshot` to navigate real sites and extract grounded data.\n"
             "- DYNATRACE DQL & LOGS: Author and run real DQL via `query_dynatrace_dql` or `search_dynatrace_logs`.\n"
             "- SANDBOXED COMMANDS & ITSM WRITES (Human-Approval-Gated): Call `run_python_script`, `run_shell_command` (bash/sh/pwsh), "
@@ -451,6 +455,7 @@ def _resolve_allowed_tools(
             "generate_html_dashboard",
             "update_html_dashboard",
             "generate_html_presentation",
+            "generate_solution_visual",
             "init_task_plan",
             "update_todo_step",
             "update_session_context",
@@ -808,19 +813,10 @@ async def _run_loop(
             )
 
             skill_tier, diagram_steps = _derive_skill_and_diagram(ctx, tool_trace, mode, active_agent.name)
-            file_name = "plan.md" if mode == "Plan" else "operations-summary.md"
-
-            if mode == "Plan" and formatted_text:
-                plan_file = save_text_file(
-                    session,
-                    conversation.id,
-                    "plan.md",
-                    formatted_text,
-                    description="Generated execution plan (Plan mode)",
-                    source="agent",
-                )
-                if not any(a.get("kind") == "file" and (a.get("data") or {}).get("id") == plan_file["id"] for a in artifacts):
-                    artifacts.append({"kind": "file", "title": "plan.md", "data": plan_file})
+            file_artifacts = [
+                a for a in artifacts if a.get("kind") in ("file", "html_preview") and isinstance(a.get("data"), dict)
+            ]
+            file_name = str((file_artifacts[-1].get("data") or {}).get("filename") or "") if file_artifacts else ""
 
             session_files = list_session_files(session, conversation.id)
             msg = Message(

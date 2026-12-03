@@ -64,7 +64,7 @@ from .features import is_feature_enabled
 from .file_store import conv_dir as conversation_dir, extract_xlsx_summary, get_session_file_path, list_session_files, save_text_file
 from .providers import ProviderError, get_provider_registry
 from .safety import check_destructive_command
-from .session_memory import read_session_memory
+from .session_memory import read_session_memory, update_todo_step
 from .skill_store import SKILLS_ROOT
 from .tools import (
     TOOL_BY_NAME,
@@ -205,6 +205,18 @@ _HARD_HANDOFF_RE = re.compile(
 _PRICE_GOAL_RE = re.compile(r"\b(cheapest|lowest|price|cost|compare|how many|count|find all|find the)\b", re.I)
 _MULTI_STEP_GOAL_RE = re.compile(r"(?:https?://|\b(cheapest|lowest|compare|investigate|how many|find all|research|step by step|audit|root cause)\b)", re.I)
 _CURRENCY_RE = re.compile(r"\$\s?\d{1,3}(?:,\d{3})*(?:\.\d{2})?")
+_META_ALREADY_DONE_RE = re.compile(
+    r"(?:already been (?:fully )?(?:executed|completed)|executed in the previous round|completed in the previous (?:round|turn)|previous round \(step|steps? \d+\s*[-–]\s*\d+\s+(?:are\s+)?already completed)",
+    re.I,
+)
+
+
+def _looks_like_meta_already_done(draft_text: str) -> bool:
+    """Detect meta continuation blurbs that refer back to a previous round instead of delivering the solution."""
+    txt = (draft_text or "").strip()
+    if not txt:
+        return False
+    return bool(_META_ALREADY_DONE_RE.search(txt)) and len(txt) < 900
 
 
 def _requires_task_plan(user_prompt: str) -> bool:
@@ -1233,7 +1245,7 @@ async def stream_copilot_sdk_turn(
         loop = asyncio.get_running_loop()
 
         active_prompt = prompt_text
-        if mode == "Agent" and not ctx.is_first_comer and _requires_task_plan(prompt_text):
+        if mode == "Agent" and not ctx.is_first_comer and agent.slug != "visualizer" and _requires_task_plan(prompt_text):
             existing_mem = read_session_memory(conversation.id)
             if not existing_mem["has_todo"]:
                 active_prompt = (
@@ -1247,6 +1259,7 @@ async def stream_copilot_sdk_turn(
                 )
         active_attachments = sdk_attachments or None
         no_progress_rounds = 0
+        best_substantive_draft = ""
 
         for round_idx in range(1, max_rounds + 1):
             streamed_chunks.clear()
@@ -1292,6 +1305,15 @@ async def stream_copilot_sdk_turn(
                             yield p2
                     break
 
+            round_raw = "".join(streamed_chunks) or final_msg_fallback["text"]
+            round_clean = clean_enterprise_markdown(_strip_think_tags(round_raw))
+            if (
+                len(round_clean) >= 160
+                and not _looks_like_meta_already_done(round_clean)
+                and not _looks_like_premature_giveup(round_clean, tool_trace, prompt_text)
+            ):
+                best_substantive_draft = round_clean
+
             if pending_created or sdk_error_msg["text"] or round_idx >= max_rounds:
                 break
 
@@ -1300,12 +1322,46 @@ async def stream_copilot_sdk_turn(
             if no_progress_rounds >= 2:
                 break
 
-            round_raw = "".join(streamed_chunks) or final_msg_fallback["text"]
-            round_clean = clean_enterprise_markdown(_strip_think_tags(round_raw))
             mem = read_session_memory(conversation.id)
 
             # Autonomous Continuation #1: TODO.md still has unchecked steps remaining!
             if mem["has_todo"] and mem["remaining"] > 0:
+                mem_tool_names = {"init_task_plan", "update_todo_step", "update_session_context", "read_session_memory"}
+                non_mem_tools = [t for t in tool_trace if str(t.get("tool") or "") not in mem_tool_names]
+                is_web_goal = bool(re.search(r"https?://", prompt_text or "", re.I)) or any(
+                    str(t.get("tool") or "").startswith("browser_") for t in non_mem_tools
+                )
+                # If this is an internal enterprise investigation where all investigative tools already ran
+                # and a rich grounded answer was produced, auto-reconcile TODO.md steps instead of triggering
+                # a redundant round that risks overwriting the solution with a meta-blurb!
+                if (
+                    not is_web_goal
+                    and not _looks_like_premature_giveup(round_clean, tool_trace, prompt_text)
+                    and len(non_mem_tools) >= max(2, int(mem.get("total") or 1) - 1)
+                    and len(round_clean) >= 240
+                    and not _looks_like_meta_already_done(round_clean)
+                ):
+                    pending_steps = [s for s in (mem.get("steps") or []) if s.get("status") not in ("done", "blocked")]
+                    for idx_s, st in enumerate(pending_steps):
+                        t_ref = non_mem_tools[min(idx_s, len(non_mem_tools) - 1)]
+                        ev_note = f"Verified via {str(t_ref.get('tool') or 'tool').replace('_', ' ')}"
+                        update_todo_step(
+                            session,
+                            conversation.id,
+                            step_number=int(st.get("step") or (idx_s + 1)),
+                            status="done",
+                            evidence=ev_note,
+                        )
+                    mem_synced = read_session_memory(conversation.id)
+                    yield _sse("todo_update", {
+                        "goal": mem_synced.get("goal") or "",
+                        "total": int(mem_synced.get("total") or 0),
+                        "completed": int(mem_synced.get("completed") or 0),
+                        "remaining": int(mem_synced.get("remaining") or 0),
+                        "steps": mem_synced.get("steps") or [],
+                    })
+                    break
+
                 nxt = mem.get("next_step") or {}
                 step_num = nxt.get("step", "?")
                 step_txt = str(nxt.get("text") or "")[:90]
@@ -1313,7 +1369,7 @@ async def stream_copilot_sdk_turn(
                     "plan",
                     "check",
                     agent.name,
-                    f"Continuing TODO.md ({mem['completed']}/{mem['total']} done · Next: Step {step_num})",
+                    f"Continuing plan ({mem['completed']}/{mem['total']} done · Next: Step {step_num})",
                     detail=step_txt,
                     status="done",
                 )
@@ -1323,10 +1379,11 @@ async def stream_copilot_sdk_turn(
                     f"You are in autonomous long-running Agent mode (round {round_idx + 1}/{max_rounds}). "
                     f"`TODO.md` still has {mem['remaining']} unfinished step(s):\n\n"
                     f"{mem['todo_md']}\n"
-                    f"Execute Step {step_num} now using your tools (`browser_query`, `browser_open`, `browser_click`, `browser_scroll`, etc.). "
+                    f"Execute Step {step_num} now using your tools (`browser_query`, `browser_open`, `browser_click`, `browser_scroll`, or operational tools). "
                     "After completing each step, call `update_todo_step(step_number=..., status='done', evidence=...)` "
                     "(or `status='blocked'` ONLY if genuinely unreachable after trying alternative links/URLs) and log key data into `context.md`. "
-                    "Do NOT instruct the user to check manually — finish ALL remaining steps and only then present the verified final answer."
+                    "Do NOT instruct the user to check manually, and NEVER reply saying 'already executed in the previous round' — "
+                    "ALWAYS present the complete, final verified findings, tables, and actionable recommendations in your final answer."
                 )
                 continue
 
@@ -1399,9 +1456,16 @@ async def stream_copilot_sdk_turn(
 
     raw_text = "".join(streamed_chunks) or final_msg_fallback["text"]
     cleaned_text = clean_enterprise_markdown(_strip_think_tags(raw_text))
+    if best_substantive_draft and (not cleaned_text or _looks_like_meta_already_done(cleaned_text)):
+        cleaned_text = best_substantive_draft
     if not cleaned_text and not pending_created:
         if any(a.get("kind") == "html_preview" for a in artifacts):
-            cleaned_text = "### Dashboard Ready\n\n- Your interactive HTML dashboard has been generated and loaded in the Live Preview pane."
+            has_vis = any((a.get("data") or {}).get("category") == "visualization" for a in artifacts if a.get("kind") == "html_preview")
+            cleaned_text = (
+                "### Interactive Visualization Ready\n\n- Your MermaidJS + GSAP solution visualization has been generated and loaded in the **Visualize** tab."
+                if has_vis
+                else "### Dashboard Ready\n\n- Your interactive HTML dashboard has been generated and loaded in the Live Preview pane."
+            )
         elif artifacts:
             cleaned_text = "### Completed\n\n- Generated the requested output artifacts below."
         else:
@@ -1480,19 +1544,11 @@ async def stream_copilot_sdk_turn(
         })
         return
 
-    # Plan mode: auto-generate plan.md if model didn't write one explicitly
-    file_name = "plan.md" if mode == "Plan" else "operations-summary.md"
-    if mode == "Plan" and cleaned_text:
-        plan_file = save_text_file(
-            session,
-            conversation.id,
-            "plan.md",
-            cleaned_text,
-            description=f"Generated execution plan ({ctx.app.name if ctx.app else 'Optimus'})",
-            source="agent",
-        )
-        if not any(a.get("kind") == "file" and (a.get("data") or {}).get("id") == plan_file["id"] for a in artifacts):
-            artifacts.append({"kind": "file", "title": "plan.md", "data": plan_file})
+    # Only report real files explicitly created by the solution (never auto-generate a default .md copy)
+    file_artifacts = [
+        a for a in artifacts if a.get("kind") in ("file", "html_preview") and isinstance(a.get("data"), dict)
+    ]
+    file_name = str((file_artifacts[-1].get("data") or {}).get("filename") or "") if file_artifacts else ""
 
     skill_tier, diagram_steps = derive_skill_and_diagram(ctx, tool_trace, mode, agent.name)
     if cleaned_text:

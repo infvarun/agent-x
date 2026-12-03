@@ -771,6 +771,76 @@ TOOL_SPECS: list[ToolSpec] = [
         },
     ),
     ToolSpec(
+        name="generate_solution_visual",
+        description=(
+            "Build an interactive, self-contained single-file MermaidJS + GSAP 3 visualization (`solution-visual.html`) "
+            "for a Command Center solution, incident triage, or workflow (supports Sequence Diagrams, Flowcharts, "
+            "Animated Infographics, Architecture diagrams, or Smart Auto mode with Pfizer Light & Dark Mode toggle, "
+            "zoom controls, SVG export, and GSAP choreography — zero external CDNs). "
+            "Call `browser_open(url='<filename>')` afterward to visually verify 0 console errors."
+        ),
+        kind="read",
+        source="Visualizer",
+        parameters={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Output HTML filename (default: solution-visual.html)."},
+                "title": {"type": "string", "description": "Clear visual title summarizing the solution."},
+                "subtitle": {"type": "string", "description": "Short subtitle describing the scope or incident."},
+                "visual_type": {
+                    "type": "string",
+                    "enum": ["sequence", "flowchart", "infographic", "architecture", "auto"],
+                    "description": "Type of visualization: 'sequence' (MermaidJS sequenceDiagram), 'flowchart' (MermaidJS flowchart), 'infographic' (GSAP 3 animated workflow & KPIs), 'architecture', or 'auto' (best combination).",
+                },
+                "mermaid_code": {
+                    "type": "string",
+                    "description": "Valid MermaidJS syntax (e.g. sequenceDiagram or flowchart LR). Quote node labels containing parentheses or punctuation.",
+                },
+                "metrics": {
+                    "type": "array",
+                    "description": "Optional 2-4 headline KPIs for the solution (label, value, detail).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string"},
+                            "value": {"type": ["number", "string"]},
+                            "prefix": {"type": "string"},
+                            "suffix": {"type": "string"},
+                            "detail": {"type": "string"},
+                        },
+                    },
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered remediation or workflow steps (title, detail, owner).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "detail": {"type": "string"},
+                            "owner": {"type": "string"},
+                        },
+                    },
+                },
+                "highlights": {
+                    "type": "array",
+                    "description": "Optional 2-4 root-cause / remediation / risk highlight cards (tag, title, detail).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tag": {"type": "string"},
+                            "title": {"type": "string"},
+                            "detail": {"type": "string"},
+                        },
+                    },
+                },
+                "takeaway": {"type": "string", "description": "One-sentence executive takeaway banner."},
+                "theme": {"type": "string", "enum": ["light", "dark"], "description": "Initial theme (default: 'light')."},
+            },
+            "required": ["title"],
+        },
+    ),
+    ToolSpec(
         name="list_joinable_teams",
         description="List approved Pfizer support teams available to join (returns public team name and description only — never exposes private members, emails, or applications).",
         kind="read",
@@ -1043,9 +1113,10 @@ FILE_TOOLS = {
     "generate_html_dashboard",
     "update_html_dashboard",
     "generate_html_presentation",
+    "generate_solution_visual",
     *MEMORY_TOOLS,
 }
-DASHBOARD_TOOLS = {"generate_html_dashboard", "update_html_dashboard", "generate_html_presentation"}
+DASHBOARD_TOOLS = {"generate_html_dashboard", "update_html_dashboard", "generate_html_presentation", "generate_solution_visual"}
 BROWSER_TOOLS = {
     "browser_open",
     "browser_click",
@@ -1634,6 +1705,59 @@ async def execute_tool(
                 "file": saved,
                 "metadata": meta,
                 "next_step": f"Call browser_open(url='{saved['filename']}') to visually verify the presentation and confirm 0 console errors.",
+            }, artifact
+
+        if tool_name == "generate_solution_visual":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace for generating visualizations."}, None
+            from .file_store import sanitize_filename
+            from .visual_builder import build_solution_visualization
+
+            out_name = str(args.get("filename") or "solution-visual.html").strip() or "solution-visual.html"
+            if not out_name.lower().endswith((".html", ".htm")):
+                out_name = f"{out_name}.html"
+            out_name = sanitize_filename(out_name)
+
+            metrics_arg = args.get("metrics") if isinstance(args.get("metrics"), list) else args.get("kpis")
+            html_text, meta = build_solution_visualization(
+                title=str(args.get("title") or "Solution Visualization"),
+                subtitle=str(args.get("subtitle") or args.get("summary") or ""),
+                visual_type=str(args.get("visual_type") or "auto"),
+                mermaid_code=str(args.get("mermaid_code") or ""),
+                metrics=metrics_arg if isinstance(metrics_arg, list) else [],
+                steps=args.get("steps") if isinstance(args.get("steps"), list) else [],
+                highlights=args.get("highlights") if isinstance(args.get("highlights"), list) else [],
+                takeaway=str(args.get("takeaway") or ""),
+                theme=str(args.get("theme") or "light"),
+            )
+            saved = save_text_file(
+                session,
+                ctx.conversation_id,
+                out_name,
+                html_text,
+                description=f"Solution visualization ({meta['title']} · {meta['visual_type']})",
+                source="agent",
+            )
+            artifact = {
+                "kind": "html_preview",
+                "title": saved["filename"],
+                "data": {
+                    "file": saved,
+                    "filename": saved["filename"],
+                    "category": "visualization",
+                    "visual_type": meta.get("visual_type", "auto"),
+                    "verified": False,
+                    "revision": iso_utc(utcnow()),
+                    "theme": meta.get("theme", "light"),
+                },
+            }
+            return {
+                "status": "visualization_generated",
+                "filename": saved["filename"],
+                "visual_type": meta.get("visual_type", "auto"),
+                "file": saved,
+                "metadata": meta,
+                "next_step": f"Call browser_open(url='{saved['filename']}') to visually verify the visualization and confirm 0 console errors.",
             }, artifact
 
         # --- Antigravity-style Browser Use Tools ---

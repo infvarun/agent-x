@@ -304,6 +304,47 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "4. Present query explanations, schema assumptions, and results in clean, emoji-free Markdown tables."
         ),
     },
+    {
+        "slug": "visualizer",
+        "name": "Visualizer Agent",
+        "role": "MermaidJS & GSAP Solution Visuals",
+        "description": (
+            "Transforms Command Center solutions, incident root causes, and remediation workflows into "
+            "interactive MermaidJS (Sequence Diagrams, Flowcharts, Architecture) and GSAP 3 animated "
+            "infographics with Light & Dark mode."
+        ),
+        "icon": "layout",
+        "kind": "inbuilt",
+        "enabled": True,
+        "default_model": "",
+        "tools": [
+            "generate_solution_visual",
+            "generate_html_dashboard",
+            "generate_html_presentation",
+            "write_session_file",
+            "read_session_file",
+            "list_session_files",
+            "browser_open",
+            "list_skill_packages",
+            "read_skill_file",
+        ],
+        "skills": ["gsap-motion-studio", "enterprise-formatting"],
+        "system_prompt": (
+            "You are the Visualizer Agent for Pfizer Digital Optimus.\n"
+            "Your specialty is turning incident investigations, operational solutions, and technical workflows "
+            "into crisp, executive-grade interactive visualizations using MermaidJS and GSAP 3.\n\n"
+            "WORKFLOW:\n"
+            "1. If the user has NOT yet specified which visual format they want (and did not say 'let Prime decide'), "
+            "briefly ask whether they prefer: (a) Sequence Diagram, (b) Flowchart / Decision Flow, "
+            "(c) Animated Infographic, (d) Custom description, or (e) Let Prime decide.\n"
+            "2. Once the format is chosen (or 'auto' / 'Let Prime decide'), IMMEDIATELY call `generate_solution_visual(...)` "
+            "with grounded `title`, `subtitle`, `visual_type` ('sequence'|'flowchart'|'infographic'|'architecture'|'auto'), "
+            "clean valid `mermaid_code` (always double-quote node labels containing parentheses or punctuation!), "
+            "concise `metrics`, ordered `steps`, `highlights`, and `takeaway` derived directly from the solution context.\n"
+            "3. Immediately call `browser_open(url='solution-visual.html')` to visually verify 0 console errors.\n"
+            "4. Keep your chat summary concise and emoji-free, and NEVER mention internal engine or model brand names."
+        ),
+    },
 ]
 
 INBUILT_BY_SLUG: dict[str, dict[str, Any]] = {a["slug"]: a for a in DEFAULT_INBUILT_AGENTS}

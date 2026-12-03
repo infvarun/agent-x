@@ -4344,10 +4344,10 @@ dialog.modal-dialog::backdrop {
   font-weight: 500;
   color: var(--ink-deep);
   white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 68%;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 0;
-  flex-shrink: 1;
 }
 
 .vsc-worklog-detail {
@@ -4356,6 +4356,8 @@ dialog.modal-dialog::backdrop {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 /* Active Session Auto-Allow Permissions Strip */
@@ -6335,4 +6337,322 @@ body.is-resizing-pane .react-flow {
   .day0-steps-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* ============================================================
+   Command Center Solution Tabs — Human in Loop, Visualize, Files
+   ============================================================ */
+.hil-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+  padding: 5px 11px;
+  border-radius: var(--r-pill);
+  border: 1px solid rgba(0, 0, 201, 0.22);
+  background: linear-gradient(90deg, rgba(0, 0, 201, 0.06) 0%, rgba(13, 148, 136, 0.06) 100%);
+  color: var(--pfizer);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.hil-live-pill:hover {
+  border-color: var(--pfizer);
+  background: rgba(0, 0, 201, 0.09);
+}
+
+.hil-live-pill-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-deep);
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.8);
+  border: 1px solid var(--hairline);
+}
+
+.hil-live-pill-link {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--pfizer);
+  margin-left: 2px;
+}
+
+.tab-dot-ready {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #0d9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.2);
+  display: inline-block;
+  margin-left: 2px;
+}
+
+.hil-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.hil-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--hairline-soft);
+  background: var(--surface-alt);
+}
+
+.hil-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hil-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--slate);
+}
+
+/* Visualize Tab — Empty Studio Card & Live MermaidJS + GSAP Stage */
+.visualize-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 40px 28px;
+  border-radius: var(--r-xl);
+  border: 1px dashed rgba(0, 0, 201, 0.26);
+  background:
+    radial-gradient(circle at 18% 12%, rgba(0, 0, 201, 0.06), transparent 46%),
+    radial-gradient(circle at 86% 84%, rgba(13, 148, 136, 0.07), transparent 48%),
+    var(--surface-alt);
+}
+
+.visualize-empty-orb {
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  background: linear-gradient(135deg, #0000c9 0%, #0d9488 100%);
+  box-shadow: 0 12px 26px rgba(0, 0, 201, 0.22);
+}
+
+.visualize-empty-kicker {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--pfizer);
+}
+
+.visualize-empty-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ink-deep);
+}
+
+.visualize-empty-desc {
+  margin: 0;
+  max-width: 540px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--slate);
+}
+
+.visualize-style-pills {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin: 2px 0 6px;
+}
+
+.visualize-empty-hint {
+  max-width: 500px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--steel);
+}
+
+.visualize-live-wrap {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-xl);
+  border: 1px solid var(--hairline);
+  background: #ffffff;
+  overflow: hidden;
+  box-shadow: var(--shadow-xs);
+}
+
+.visualize-fullscreen-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(5, 0, 56, 0.56);
+  backdrop-filter: blur(4px);
+  padding: 16px;
+  display: flex;
+}
+
+.visualize-live-wrap.is-fullscreen {
+  width: 100%;
+  height: 100%;
+  box-shadow: 0 24px 70px rgba(5, 0, 56, 0.34);
+}
+
+.visualize-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.visualize-live-stage {
+  position: relative;
+  width: 100%;
+  min-height: 620px;
+  height: 68vh;
+  background: #f5f7fc;
+}
+
+.visualize-live-wrap.is-fullscreen .visualize-live-stage {
+  flex: 1;
+  height: calc(100vh - 90px);
+}
+
+.visualize-live-iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #ffffff;
+}
+
+/* Files Tab Empty State */
+.files-empty-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 20px;
+  border-radius: var(--r-lg);
+  border: 1px dashed var(--hairline-strong);
+  background: var(--surface-alt);
+}
+
+/* Command Center Sidebar — Guided Visualizer Agent Question Card */
+.sidebar-vis-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--r-xl);
+  border: 1px solid rgba(0, 0, 201, 0.24);
+  background:
+    linear-gradient(155deg, rgba(0, 0, 201, 0.045) 0%, rgba(13, 148, 136, 0.04) 55%, #ffffff 100%);
+  box-shadow: 0 8px 22px rgba(0, 0, 201, 0.08);
+  animation: fadeSlideIn 200ms var(--ease);
+}
+
+.sidebar-vis-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-vis-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--pfizer);
+}
+
+.sidebar-vis-question {
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--ink-deep);
+  margin: 0;
+}
+
+.sidebar-vis-options {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sidebar-vis-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--hairline);
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), transform 140ms var(--ease), box-shadow 140ms var(--ease);
+}
+
+.sidebar-vis-opt:hover:not(:disabled) {
+  border-color: var(--pfizer);
+  box-shadow: 0 4px 12px rgba(0, 0, 201, 0.1);
+  transform: translateY(-1px);
+}
+
+.sidebar-vis-opt.is-recommended {
+  border-color: rgba(0, 0, 201, 0.34);
+  background: linear-gradient(90deg, rgba(0, 0, 201, 0.04) 0%, rgba(13, 148, 136, 0.04) 100%);
+}
+
+.sidebar-vis-opt-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--pfizer-tint);
+  color: var(--pfizer);
+  margin-top: 1px;
+}
+
+.sidebar-vis-opt-title {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-deep);
+}
+
+.sidebar-vis-opt-sub {
+  display: block;
+  font-size: 11.5px;
+  color: var(--slate);
+  line-height: 1.38;
+  margin-top: 1px;
 }

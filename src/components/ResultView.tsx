@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   downloadAuthenticatedFile,
   fetchAuthenticatedBlobUrl,
@@ -25,8 +26,8 @@ import { TelemetryChart } from "./TelemetryChart";
 
 const MarkdownBody = lazy(() => import("./MarkdownBody"));
 
-const RESULT_TABS = ["Overview", "Table", "Chart", "Diagram", "Browser", "Files"] as const;
-type ResultTab = (typeof RESULT_TABS)[number];
+export const RESULT_TABS = ["Solution Overview", "Human in loop", "Visualize", "Browser", "Files"] as const;
+export type ResultTab = (typeof RESULT_TABS)[number];
 
 export interface ActiveTurnView {
   prompt: string;
@@ -92,6 +93,7 @@ const TOOL_VERB_MAP: Record<string, string> = {
   "generate html dashboard": "Built animated dashboard",
   "update html dashboard": "Updated live dashboard",
   "generate html presentation": "Built animated presentation",
+  "generate solution visual": "Built MermaidJS + GSAP visual",
   "analyze uploaded pdf": "Analyzed PDF document",
   "read session file": "Read file",
   "write session file": "Wrote file",
@@ -103,6 +105,9 @@ const TOOL_VERB_MAP: Record<string, string> = {
   "validate sql dialect": "Validated SQL query",
   "query dynatrace dql": "Ran Dynatrace DQL",
   "search dynatrace logs": "Searched Dynatrace logs",
+  "get dynatrace metrics": "Checked Dynatrace metrics",
+  "list dynatrace problems": "Checked Dynatrace problems",
+  "get app runbook": "Checked application runbook",
   "list incidents": "Checked ServiceNow incidents",
   "get incident": "Inspected incident",
   "list changes": "Checked change requests",
@@ -245,23 +250,25 @@ export function CopilotActivityTimeline({
   streaming,
   agentName,
   compact = false,
+  defaultExpanded = false,
 }: {
   activities: AgentActivityItem[];
   streaming: boolean;
   agentName: string;
   compact?: boolean;
+  defaultExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(streaming);
+  const [expanded, setExpanded] = useState(defaultExpanded || streaming);
   const prevStreamingRef = useRef(streaming);
 
   useEffect(() => {
     if (streaming) {
       setExpanded(true);
-    } else if (prevStreamingRef.current && !streaming) {
+    } else if (prevStreamingRef.current && !streaming && !defaultExpanded) {
       setExpanded(false);
     }
     prevStreamingRef.current = streaming;
-  }, [streaming]);
+  }, [streaming, defaultExpanded]);
 
   if (!activities.length && !streaming) return null;
 
@@ -1064,6 +1071,211 @@ export function buildStandaloneHtmlReport(turn: ActiveTurnView, tableData: { hea
 </html>`;
 }
 
+function VisualizationStage({
+  file,
+  visualType,
+  refreshKey = 0,
+  streaming,
+  verified,
+  onRequestVisualization,
+}: {
+  file: SessionFile | null;
+  visualType?: string;
+  refreshKey?: number;
+  streaming: boolean;
+  verified?: boolean;
+  onRequestVisualization?: () => void;
+}) {
+  const [html, setHtml] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreen]);
+
+  useEffect(() => {
+    if (!file) {
+      setHtml(null);
+      setError(null);
+      return;
+    }
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    fetchAuthenticatedText(file.preview_url)
+      .then((text) => {
+        if (!alive) return;
+        setHtml(text);
+      })
+      .catch((err: unknown) => {
+        if (!alive) return;
+        setError(err instanceof Error ? err.message : "Could not load visualization.");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [file?.id, file?.size_bytes, file?.preview_url, refreshKey, reloadTick]);
+
+  if (!file) {
+    return (
+      <div className="visualize-empty-card">
+        <div className="visualize-empty-orb" aria-hidden="true">
+          <Icon name="layout" size={26} />
+        </div>
+        <div className="visualize-empty-kicker">VISUALIZER AGENT · MERMAIDJS + GSAP</div>
+        <h3 className="visualize-empty-title">Visualize This Solution</h3>
+        <p className="visualize-empty-desc">
+          Transform this solution into an interactive, animated visual tailored to your workflow — complete with Pfizer
+          Light &amp; Dark mode, zoom controls, and SVG export.
+        </p>
+
+        <div className="visualize-style-pills" aria-label="Supported visual styles">
+          <span className="pill pill-pfizer">Sequence Diagram</span>
+          <span className="pill pill-teal">Decision Flowchart</span>
+          <span className="pill pill-neutral">Animated Infographic</span>
+          <span className="pill pill-neutral">Let Prime Decide</span>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", justifyContent: "center" }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={streaming || !onRequestVisualization}
+            onClick={() => onRequestVisualization?.()}
+          >
+            {streaming ? (
+              <>
+                <Icon name="loader" size={15} className="spin" /> Visualizer Agent working…
+              </>
+            ) : (
+              <>
+                <Icon name="sparkle" size={15} /> Generate Visualization
+              </>
+            )}
+          </button>
+        </div>
+
+        <small className="visualize-empty-hint">
+          Clicking <strong>Generate Visualization</strong> opens the Visualizer Agent in the Command Center Copilot
+          sidebar so you can choose a diagram style, describe your own visual, or let Prime pick the best fit.
+        </small>
+      </div>
+    );
+  }
+
+  const labelMap: Record<string, string> = {
+    sequence: "Sequence Diagram",
+    flowchart: "Flowchart",
+    infographic: "Animated Infographic",
+    architecture: "Architecture Diagram",
+    timeline: "Timeline Flow",
+  };
+  const typeLabel = (visualType && labelMap[visualType]) || "MermaidJS + GSAP";
+
+  const liveView = (
+    <div className={`visualize-live-wrap${fullscreen ? " is-fullscreen" : ""}`}>
+      <div className="visualize-live-bar">
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
+          <span className="pill pill-pfizer" style={{ fontSize: 11 }}>
+            <Icon name="sparkle" size={11} /> {typeLabel}
+          </span>
+          <span className="mono" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-deep)" }}>
+            {file.filename}
+          </span>
+          {verified ? (
+            <span className="pill pill-success" style={{ fontSize: 10.5 }}>
+              <Icon name="check" size={11} /> Verified
+            </span>
+          ) : null}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {onRequestVisualization ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              style={{ height: 30, fontSize: 12 }}
+              disabled={streaming}
+              onClick={() => {
+                setFullscreen(false);
+                onRequestVisualization();
+              }}
+            >
+              <Icon name="sparkle" size={13} /> Change Visual
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+            onClick={() => setReloadTick((n) => n + 1)}
+            title="Reload interactive visualization"
+          >
+            <Icon name="refresh" size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+            onClick={() => setFullscreen((f) => !f)}
+            title={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+            aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+          >
+            <Icon name={fullscreen ? "close" : "maximize"} size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+            onClick={() => void downloadAuthenticatedFile(file.download_url, file.filename)}
+          >
+            <Icon name="download" size={13} /> HTML
+          </button>
+        </div>
+      </div>
+
+      <div className="visualize-live-stage">
+        {loading && !html ? (
+          <div style={{ padding: 32, display: "flex", alignItems: "center", justifyContent: "center", gap: 10, color: "var(--slate)" }}>
+            <Icon name="loader" size={16} className="spin" /> Loading interactive MermaidJS + GSAP visualization…
+          </div>
+        ) : error ? (
+          <div style={{ padding: 24, color: "var(--coral-dark)", fontSize: 13 }}>{error}</div>
+        ) : html ? (
+          <iframe
+            key={`${file.id}-${file.size_bytes}-${refreshKey}-${reloadTick}`}
+            title={file.filename}
+            className="visualize-live-iframe"
+            sandbox="allow-scripts allow-same-origin allow-downloads"
+            srcDoc={html}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+
+  if (fullscreen && typeof document !== "undefined") {
+    return createPortal(
+      <div className="visualize-fullscreen-backdrop" role="dialog" aria-modal="true" aria-label={file.filename}>
+        {liveView}
+      </div>,
+      document.body,
+    );
+  }
+  return liveView;
+}
+
 export function ResultView({
   turn,
   fallbackMetric,
@@ -1073,6 +1285,13 @@ export function ResultView({
   onTogglePin,
   onStartOver,
   onDecideAction,
+  visualizationFile,
+  visualizationType,
+  visualRefreshKey = 0,
+  requestedTab,
+  requestedTabSeq = 0,
+  onTabChange,
+  onRequestVisualization,
 }: {
   turn: ActiveTurnView;
   fallbackMetric?: MetricSeries | null;
@@ -1082,9 +1301,27 @@ export function ResultView({
   onTogglePin?: () => void;
   onStartOver: () => void;
   onDecideAction: (actionId: number, decision: ApprovalDecision, comment: string) => void;
+  visualizationFile?: SessionFile | null;
+  visualizationType?: string;
+  visualRefreshKey?: number;
+  requestedTab?: ResultTab | null;
+  requestedTabSeq?: number;
+  onTabChange?: (tab: ResultTab) => void;
+  onRequestVisualization?: (turn: ActiveTurnView) => void;
 }) {
-  const [tab, setTab] = useState<ResultTab>("Overview");
+  const [tab, setTab] = useState<ResultTab>("Solution Overview");
   const [copiedAll, setCopiedAll] = useState(false);
+
+  useEffect(() => {
+    if (requestedTab && requestedTabSeq > 0) {
+      setTab(requestedTab);
+    }
+  }, [requestedTab, requestedTabSeq]);
+
+  function selectTab(next: ResultTab) {
+    setTab(next);
+    onTabChange?.(next);
+  }
 
   const metricArtifact = turn.artifacts.find((a) => a.kind === "metrics")?.data as MetricSeries | undefined;
   const chartSeries = metricArtifact ?? fallbackMetric ?? null;
@@ -1094,21 +1331,69 @@ export function ResultView({
     .filter((a) => a.kind === "browser_frame")
     .map((a) => a.data as BrowserFrameData);
 
-  // Merge session files from API with any live-streamed file / screenshot artifacts
+  // Merge real solution files from API and turn artifacts (NEVER synthesize a default .md file!)
+  const extractArtifactFile = (data: unknown): SessionFile | null => {
+    if (!data || typeof data !== "object") return null;
+    const rec = data as Record<string, unknown>;
+    const candidate = (rec.file && typeof rec.file === "object" ? rec.file : rec) as Partial<SessionFile>;
+    if (typeof candidate.id === "number" && typeof candidate.preview_url === "string") {
+      return candidate as SessionFile;
+    }
+    return null;
+  };
   const fileMap = new Map<number, SessionFile>();
   for (const f of turn.files) fileMap.set(f.id, f);
   for (const art of turn.artifacts) {
-    if (art.kind === "file" && art.data) {
-      const sf = art.data as SessionFile;
-      if (sf.id) fileMap.set(sf.id, sf);
+    if ((art.kind === "file" || art.kind === "html_preview") && art.data) {
+      const sf = extractArtifactFile(art.data);
+      if (sf) fileMap.set(sf.id, sf);
     } else if (art.kind === "browser_frame" && art.data) {
       const bf = art.data as BrowserFrameData;
       if (bf.file?.id) fileMap.set(bf.file.id, bf.file);
     }
   }
-  const allFiles = Array.from(fileMap.values());
+  const solutionFiles = Array.from(fileMap.values()).filter(
+    (f) => f.filename !== "operations-summary.md",
+  );
+  const downloadableNonImageFiles = solutionFiles.filter((f) => !f.mime_type.startsWith("image/"));
+
+  // Resolve visualization HTML file from turn artifacts or passed conversation-level visualizationFile
+  const turnVisArt = [...turn.artifacts]
+    .reverse()
+    .find(
+      (a) =>
+        a.kind === "html_preview" &&
+        a.data &&
+        (((a.data as Record<string, unknown>).category === "visualization") ||
+          String((a.data as Record<string, unknown>).filename || "").toLowerCase().includes("visual")),
+    );
+  const turnHtmlArt = [...turn.artifacts]
+    .reverse()
+    .find((a) => a.kind === "html_preview" && a.data);
+  const resolvedVisualArt = turnVisArt ?? turnHtmlArt;
+  const activeVisualFile: SessionFile | null =
+    extractArtifactFile(resolvedVisualArt?.data) ?? visualizationFile ?? null;
+  const activeVisualType =
+    (resolvedVisualArt?.data as { visual_type?: string } | undefined)?.visual_type ?? visualizationType;
+  const visualVerified = Boolean(
+    activeVisualFile &&
+      browserFrames.some(
+        (bf) =>
+          bf.console_errors.length === 0 &&
+          bf.failed_requests.length === 0 &&
+          (bf.url.includes(activeVisualFile.filename) || bf.label.includes(activeVisualFile.filename)),
+      ),
+  );
+
+  // Only show structured evidence table in Human in loop when real record/SQL/DQL artifacts exist
+  const hasRealEvidence = turn.artifacts.some((a) =>
+    ["sql_result", "dql_result", "incidents", "problems", "record"].includes(a.kind),
+  );
   const tableData = buildEvidenceRows(turn);
   const agentLabel = turn.agent || "Prime";
+  const pendingActions = turn.actions.filter((a) => a.status === "pending");
+  const resolvedActions = turn.actions.filter((a) => a.status !== "pending");
+  const hilStepCount = turn.activities.length + turn.toolTrace.length;
 
   function copyFullOutput() {
     if (!turn.content) return;
@@ -1122,30 +1407,13 @@ export function ResultView({
     const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
     const a = document.createElement("a");
     a.href = url;
-    a.download = "optimus-report.html";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function exportSummaryMarkdown() {
-    const md = [
-      `# ${turn.prompt}`,
-      "",
-      `> ${agentLabel} · ${turn.mode} output · ${turn.skill}`,
-      "",
-      turn.content || "_Response in progress._",
-      "",
-    ].join("\n");
-    const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = turn.file || (turn.mode === "Plan" ? "plan.md" : "operations-summary.md");
+    a.download = "optimus-solution.html";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   return (
-    <div className="tab-panel-enter" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="tab-panel-enter" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Top action bar: Start over + Skill + Pin */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <button type="button" className="btn btn-secondary btn-sm" onClick={onStartOver}>
@@ -1190,20 +1458,22 @@ export function ResultView({
         </div>
       ) : null}
 
-      {/* Result Heading (no duplicate mascot; uses crisp agent badge icon) */}
+      {/* Clean Solution Header (execution trace, TODO plan & worklog live neatly inside "Human in loop") */}
       <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
         <span className="tile-icon" style={{ width: 42, height: 42, borderRadius: "var(--r-lg)" }}>
           <Icon
             name={
-              turn.agentSlug === "data-analyst"
-                ? "database"
-                : turn.agentSlug === "analyzer"
-                  ? "activity"
-                  : turn.agentSlug === "itsm"
-                    ? "ticket"
-                    : turn.agentSlug === "browser"
-                      ? "globe"
-                      : "star"
+              turn.agentSlug === "visualizer"
+                ? "layout"
+                : turn.agentSlug === "data-analyst"
+                  ? "database"
+                  : turn.agentSlug === "analyzer"
+                    ? "activity"
+                    : turn.agentSlug === "itsm"
+                      ? "ticket"
+                      : turn.agentSlug === "browser"
+                        ? "globe"
+                        : "star"
             }
             size={18}
           />
@@ -1212,55 +1482,38 @@ export function ResultView({
           <div className="eyebrow">
             <span className="eyebrow-dot" />
             {turn.agentSlug === "prime" || !turn.agentSlug ? "★ " : ""}
-            {agentLabel.toUpperCase()} · {turn.mode.toUpperCase()} OUTPUT
+            {agentLabel.toUpperCase()} · {turn.mode.toUpperCase()} SOLUTION
           </div>
-          <h1 style={{ fontSize: 22, fontWeight: 700, marginTop: 2, lineHeight: 1.25, overflowWrap: "anywhere" }}>
+          <h1 style={{ fontSize: 21, fontWeight: 700, marginTop: 2, lineHeight: 1.25, overflowWrap: "anywhere" }}>
             {turn.prompt}
           </h1>
-          {turn.toolTrace.length > 0 ? (
-            <div className="tool-trace-list" style={{ marginTop: 8 }}>
-              {turn.toolTrace.map((t) => (
-                <span
-                  key={t.id}
-                  className={`tool-chip ${t.status === "running" ? "is-running" : t.status === "error" ? "is-error" : "is-ok"}`}
-                >
-                  <Icon
-                    name={t.status === "running" ? "loader" : t.status === "error" ? "alert" : "check"}
-                    size={11}
-                    className={t.status === "running" ? "spin" : undefined}
-                  />
-                  {t.agent ? `${t.agent} · ` : `${t.source} · `}
-                  {t.tool}
+          {turn.streaming ? (
+            <button
+              type="button"
+              className="hil-live-pill"
+              onClick={() => selectTab("Human in loop")}
+              title="Inspect live plan, tools, and execution steps"
+            >
+              <Icon name="loader" size={12} className="spin" />
+              <span>
+                {turn.activities.length
+                  ? humanizeActivity(turn.activities[turn.activities.length - 1]).verb
+                  : `${agentLabel} working`}
+                …
+              </span>
+              {turn.todo && turn.todo.total > 0 ? (
+                <span className="hil-live-pill-meta">
+                  Plan {turn.todo.completed}/{turn.todo.total}
                 </span>
-              ))}
-            </div>
+              ) : null}
+              <span className="hil-live-pill-link">Human in loop →</span>
+            </button>
           ) : null}
         </div>
       </div>
 
-      {/* Active Session Permissions Strip */}
-      {turn.sessionPermissions.length > 0 ? (
-        <div className="session-perm-strip">
-          <Icon name="shield" size={13} />
-          <span>Session auto-allow active:</span>
-          {turn.sessionPermissions.map((perm) => (
-            <span key={perm} className="pill pill-success mono" style={{ fontSize: 10.5, padding: "2px 8px" }}>
-              {perm}
-            </span>
-          ))}
-        </div>
-      ) : null}
-
-      {/* Live TODO Task Plan Checklist & Sleek VS Code Copilot Working Log */}
-      <CopilotTodoCard todo={turn.todo} streaming={turn.streaming} />
-      <CopilotActivityTimeline
-        activities={turn.activities}
-        streaming={turn.streaming}
-        agentName={agentLabel}
-      />
-
-      {/* Human-in-the-loop Approval Cards */}
-      {turn.actions.map((act) => (
+      {/* Pending Human-in-the-loop Approval Cards always surface immediately */}
+      {pendingActions.map((act) => (
         <ApprovalBanner
           key={act.id}
           action={act}
@@ -1275,25 +1528,38 @@ export function ResultView({
         </div>
       ) : null}
 
-      {/* Final Output Card with Overview | Table | Chart | Diagram | Browser | Files + Copy/Export HTML */}
-      <section className="board-card" aria-label="Final response output">
+      {/* Solution-Oriented Tabs: Solution Overview | Human in loop | Visualize | Browser | Files */}
+      <section className="board-card" aria-label="Solution workspace">
         <div className="board-toolbar">
-          <div className="pill-tabs">
+          <div className="pill-tabs" role="tablist" aria-label="Solution sections">
             {RESULT_TABS.map((t) => (
               <button
                 key={t}
                 type="button"
+                role="tab"
                 className="pill-tab"
-                style={{ height: 30, padding: "0 12px", fontSize: 12.5 }}
+                style={{ height: 31, padding: "0 13px", fontSize: 12.5 }}
+                aria-selected={tab === t}
                 aria-pressed={tab === t}
-                onClick={() => setTab(t)}
+                onClick={() => selectTab(t)}
               >
+                {t === "Visualize" ? <Icon name="sparkle" size={12} /> : null}
                 {t}
+                {t === "Human in loop" && turn.todo && turn.todo.total > 0 ? (
+                  <span className="tab-count">
+                    {turn.todo.completed}/{turn.todo.total}
+                  </span>
+                ) : t === "Human in loop" && hilStepCount > 0 ? (
+                  <span className="tab-count">{turn.activities.length || turn.toolTrace.length}</span>
+                ) : null}
+                {t === "Visualize" && activeVisualFile ? (
+                  <span className="tab-dot-ready" aria-label="Visualization ready" />
+                ) : null}
                 {t === "Browser" && browserFrames.length > 0 ? (
                   <span className="tab-count">{browserFrames.length}</span>
                 ) : null}
-                {t === "Files" ? (
-                  <span className="tab-count">{Math.max(allFiles.length, 1)}</span>
+                {t === "Files" && solutionFiles.length > 0 ? (
+                  <span className="tab-count">{solutionFiles.length}</span>
                 ) : null}
               </button>
             ))}
@@ -1302,7 +1568,7 @@ export function ResultView({
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             {turn.streaming ? (
               <span className="pill pill-pfizer" style={{ fontSize: 11.5 }}>
-                <Icon name="loader" size={12} className="spin" /> Building output…
+                <Icon name="loader" size={12} className="spin" /> Preparing solution…
               </span>
             ) : turn.content ? (
               <>
@@ -1318,7 +1584,8 @@ export function ResultView({
         </div>
 
         <div key={tab} className="tab-panel-enter" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 16 }}>
-          {tab === "Overview" ? (
+          {/* TAB 1: SOLUTION OVERVIEW — focused purely on the actionable formatted solution */}
+          {tab === "Solution Overview" ? (
             <>
               {turn.content ? (
                 <Suspense fallback={<p>{turn.content}</p>}>
@@ -1327,11 +1594,11 @@ export function ResultView({
               ) : turn.streaming ? (
                 <div style={{ display: "flex", alignItems: "center", gap: 10, color: "var(--slate)", padding: "12px 0" }}>
                   <Icon name="loader" size={16} className="spin" />
-                  {agentLabel} is orchestrating specialist agents, tools, and formatting…
+                  {agentLabel} is assembling your formatted solution…
                 </div>
-              ) : turn.actions.some((a) => a.status === "pending") ? (
+              ) : pendingActions.length > 0 ? (
                 <p style={{ color: "var(--slate)" }}>
-                  Waiting for your approval above before executing and completing the summary.
+                  Waiting for your approval above before executing and finalizing the solution.
                 </p>
               ) : null}
 
@@ -1349,106 +1616,202 @@ export function ResultView({
                   title={art.title || "Dynatrace Grail Log Query"}
                 />
               ))}
-              {browserFrames.length > 0 ? <BrowserFrameViewer frames={browserFrames} /> : null}
-              {metricArtifact ? <TelemetryChart series={metricArtifact} /> : null}
 
-              {/* Inline quick-download bar when agent generated downloadable files */}
-              {allFiles.filter((f) => !f.mime_type.startsWith("image/")).length > 0 ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <strong style={{ fontSize: 13, color: "var(--ink-deep)" }}>Generated Files</strong>
-                  {allFiles
-                    .filter((f) => !f.mime_type.startsWith("image/"))
-                    .map((sf) => (
-                      <SessionFileRow key={sf.id} file={sf} />
-                    ))}
+              {/* Only show downloadable solution files inline when real artifacts were created */}
+              {downloadableNonImageFiles.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 4 }}>
+                  <strong style={{ fontSize: 13, color: "var(--ink-deep)" }}>Solution Artifacts</strong>
+                  {downloadableNonImageFiles.map((sf) => (
+                    <SessionFileRow key={sf.id} file={sf} />
+                  ))}
                 </div>
               ) : null}
             </>
           ) : null}
 
-          {tab === "Table" ? (
-            <div className="data-table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    {tableData.headers.map((h) => (
-                      <th key={h}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {tableData.rows.map((row, idx) => (
-                    <tr key={idx}>
-                      {row.map((cell, ci) => (
-                        <td key={ci} className={ci === 0 ? "mono" : undefined} style={ci === 0 ? { fontWeight: 600 } : undefined}>
-                          {cell}
-                        </td>
-                      ))}
-                    </tr>
+          {/* TAB 2: HUMAN IN LOOP — how AI achieved this result (tools, plan, working log, approvals, response-time chart) */}
+          {tab === "Human in loop" ? (
+            <div className="hil-stack">
+              {/* Session auto-allow permissions */}
+              {turn.sessionPermissions.length > 0 ? (
+                <div className="session-perm-strip">
+                  <Icon name="shield" size={13} />
+                  <span>Session auto-allow active:</span>
+                  {turn.sessionPermissions.map((perm) => (
+                    <span key={perm} className="pill pill-success mono" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+                      {perm}
+                    </span>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
-
-          {tab === "Chart" ? (
-            chartSeries ? (
-              <TelemetryChart series={chartSeries} />
-            ) : (
-              <p style={{ color: "var(--steel)", fontSize: 13.5 }}>
-                No Dynatrace telemetry chart available for this context. Link a Dynatrace entity in App Configuration to see live charts.
-              </p>
-            )
-          ) : null}
-
-          {tab === "Diagram" ? (
-            <div className="result-diagram-flow" aria-label="Execution flow diagram">
-              {(turn.diagram.length ? turn.diagram : [turn.skill, `${turn.mode} Mode`, turn.file]).map((step, i) => (
-                <div key={`${i}-${step}`} className="result-diagram-step">
-                  {i > 0 ? <Icon name="arrow" size={16} /> : null}
-                  <span className="result-diagram-box">{step}</span>
                 </div>
-              ))}
+              ) : null}
+
+              {/* Tools executed by agents */}
+              {turn.toolTrace.length > 0 ? (
+                <div className="hil-section">
+                  <div className="hil-section-head">
+                    <span className="hil-section-title">
+                      <Icon name="sliders" size={13} /> Tools &amp; Agents Executed
+                    </span>
+                    <span className="pill pill-neutral" style={{ fontSize: 11 }}>
+                      {turn.toolTrace.length} call{turn.toolTrace.length === 1 ? "" : "s"}
+                    </span>
+                  </div>
+                  <div className="tool-trace-list">
+                    {turn.toolTrace.map((t) => (
+                      <span
+                        key={t.id}
+                        className={`tool-chip ${t.status === "running" ? "is-running" : t.status === "error" ? "is-error" : "is-ok"}`}
+                      >
+                        <Icon
+                          name={t.status === "running" ? "loader" : t.status === "error" ? "alert" : "check"}
+                          size={11}
+                          className={t.status === "running" ? "spin" : undefined}
+                        />
+                        {t.agent ? `${t.agent} · ` : `${t.source} · `}
+                        {t.tool}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Task Plan Checklist (TODO.md) */}
+              <CopilotTodoCard todo={turn.todo} streaming={turn.streaming} />
+
+              {/* Step-by-step Execution Working Log (expanded by default in Human in loop) */}
+              <CopilotActivityTimeline
+                activities={turn.activities}
+                streaming={turn.streaming}
+                agentName={agentLabel}
+                defaultExpanded
+              />
+
+              {/* Approval Decisions History */}
+              {resolvedActions.length > 0 ? (
+                <div className="hil-section">
+                  <div className="hil-section-head">
+                    <span className="hil-section-title">
+                      <Icon name="shield" size={13} /> Approval History
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {resolvedActions.map((act) => (
+                      <ApprovalBanner
+                        key={act.id}
+                        action={act}
+                        disabled
+                        onDecide={onDecideAction}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Response Time / Telemetry Chart (moved from Chart tab) */}
+              {chartSeries ? (
+                <div className="hil-section">
+                  <div className="hil-section-head">
+                    <span className="hil-section-title">
+                      <Icon name="activity" size={13} /> Response Time &amp; Telemetry
+                    </span>
+                  </div>
+                  <TelemetryChart series={chartSeries} />
+                </div>
+              ) : null}
+
+              {/* Grounded Evidence Table (only when real records were fetched) */}
+              {hasRealEvidence && tableData.rows.length > 0 ? (
+                <div className="hil-section">
+                  <div className="hil-section-head">
+                    <span className="hil-section-title">
+                      <Icon name="database" size={13} /> Grounded Evidence Records
+                    </span>
+                    <span className="pill pill-neutral" style={{ fontSize: 11 }}>
+                      {tableData.rows.length} row{tableData.rows.length === 1 ? "" : "s"}
+                    </span>
+                  </div>
+                  <div className="data-table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          {tableData.headers.map((h) => (
+                            <th key={h}>{h}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tableData.rows.map((row, idx) => (
+                          <tr key={idx}>
+                            {row.map((cell, ci) => (
+                              <td key={ci} className={ci === 0 ? "mono" : undefined} style={ci === 0 ? { fontWeight: 600 } : undefined}>
+                                {cell}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : null}
+
+              {!turn.toolTrace.length && !turn.activities.length && !turn.todo && !chartSeries && !resolvedActions.length ? (
+                <p style={{ color: "var(--steel)", fontSize: 13.5 }}>
+                  Direct guidance response — no external tools or approval gates were required for this turn.
+                </p>
+              ) : null}
             </div>
           ) : null}
 
+          {/* TAB 3: VISUALIZE — MermaidJS + GSAP interactive solution visualization */}
+          {tab === "Visualize" ? (
+            <VisualizationStage
+              file={activeVisualFile}
+              visualType={activeVisualType}
+              refreshKey={visualRefreshKey}
+              streaming={turn.streaming}
+              verified={visualVerified}
+              onRequestVisualization={onRequestVisualization ? () => onRequestVisualization(turn) : undefined}
+            />
+          ) : null}
+
+          {/* TAB 4: BROWSER */}
           {tab === "Browser" ? (
             browserFrames.length > 0 ? (
               <BrowserFrameViewer frames={browserFrames} />
             ) : (
               <p style={{ color: "var(--steel)", fontSize: 13.5 }}>
-                No browser screenshots captured in this turn yet. Switch to <strong>Agent</strong> mode and ask Prime to open a URL (e.g.{" "}
-                <span className="mono">Open http://localhost:8443 in the browser and verify the UI</span>).
+                No browser screenshots captured in this turn yet. Switch to <strong>Agent</strong> mode and ask Prime to
+                open a URL or visually inspect a page.
               </p>
             )
           ) : null}
 
+          {/* TAB 5: FILES — Strictly real solution files only (no synthetic .md file!) */}
           {tab === "Files" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {allFiles.map((sf) => (
-                <SessionFileRow key={sf.id} file={sf} />
-              ))}
-              {!allFiles.some((f) => f.filename === (turn.file || (turn.mode === "Plan" ? "plan.md" : "operations-summary.md"))) ? (
-                <div className="file-download-row">
-                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                    <span className="tile-icon">
-                      <Icon name="file" size={18} />
-                    </span>
-                    <div>
-                      <strong className="mono" style={{ display: "block", fontSize: 13.5, color: "var(--ink-deep)" }}>
-                        {turn.file || (turn.mode === "Plan" ? "plan.md" : "operations-summary.md")}
-                      </strong>
-                      <small style={{ color: "var(--steel)" }}>
-                        Full response export (Markdown)
-                      </small>
-                    </div>
-                  </div>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={exportSummaryMarkdown}>
-                    <Icon name="download" size={14} /> Export
-                  </button>
+            solutionFiles.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {solutionFiles.map((sf) => (
+                  <SessionFileRow key={sf.id} file={sf} />
+                ))}
+              </div>
+            ) : (
+              <div className="files-empty-state">
+                <span className="tile-icon" style={{ width: 40, height: 40 }}>
+                  <Icon name="file" size={18} />
+                </span>
+                <div>
+                  <strong style={{ display: "block", fontSize: 14, color: "var(--ink-deep)" }}>
+                    No files required for this solution
+                  </strong>
+                  <p style={{ fontSize: 13, color: "var(--slate)", marginTop: 4, lineHeight: 1.5 }}>
+                    Files are attached automatically only when the solution produces concrete deliverables — such as{" "}
+                    <span className="mono">.sql</span> scripts for data modifications, <span className="mono">.html</span>{" "}
+                    dashboards or visualizations, <span className="mono">.csv</span> exports, or runnable scripts.
+                  </p>
                 </div>
-              ) : null}
-            </div>
+              </div>
+            )
           ) : null}
         </div>
       </section>

@@ -16,6 +16,7 @@ import type {
   Incident,
   ModelOption,
   PendingAction,
+  SessionFile,
   Team,
   TeamApp,
   TodoPlanState,
@@ -26,7 +27,13 @@ import type {
 import { Composer } from "../components/Composer";
 import { Icon } from "../components/Icons";
 import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
-import { ResultView, UserAttachmentsStrip, type ActiveTurnView } from "../components/ResultView";
+import {
+  CopilotActivityTimeline,
+  ResultView,
+  UserAttachmentsStrip,
+  type ActiveTurnView,
+  type ResultTab,
+} from "../components/ResultView";
 import { TelemetryChart } from "../components/TelemetryChart";
 import { setMascotWorking } from "../lib/mascotBus";
 
@@ -115,6 +122,11 @@ export function WorkspaceView({
   const [liveActions, setLiveActions] = useState<PendingAction[]>([]);
   const [liveSessionPerms, setLiveSessionPerms] = useState<string[]>([]);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [visPickerTurn, setVisPickerTurn] = useState<ActiveTurnView | null>(null);
+  const [visStreaming, setVisStreaming] = useState(false);
+  const [requestedTab, setRequestedTab] = useState<ResultTab | null>(null);
+  const [requestedTabSeq, setRequestedTabSeq] = useState(0);
+  const [visRefreshKey, setVisRefreshKey] = useState(0);
   const copilotSidebar = useResizableSidebar({
     storageKey: "optimus-sidebar-w:workspace",
     defaultWidth: 400,
@@ -126,6 +138,13 @@ export function WorkspaceView({
 
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const visKeepSolutionMsgIdRef = useRef<number | null>(null);
+  const sidebarPanelRef = useRef<HTMLElement>(null);
+
+  function focusResultTab(next: ResultTab) {
+    setRequestedTab(next);
+    setRequestedTabSeq((n) => n + 1);
+  }
 
   const { mutate: mutateGlobal } = useSWRConfig();
 
@@ -157,6 +176,7 @@ export function WorkspaceView({
     if (!Array.isArray(allowed) || allowed.length === 0) return agents;
     const set = new Set(allowed);
     set.add("prime");
+    set.add("visualizer");
     return agents.filter((a) => set.has(a.slug));
   })();
   const activeAgentObj = appEnabledAgents.find((a) => a.slug === agentSlug) || agents.find((a) => a.slug === agentSlug);
@@ -181,6 +201,9 @@ export function WorkspaceView({
     setLiveSessionPerms([]);
     setStreamError(null);
     setStreaming(false);
+    setVisPickerTurn(null);
+    setVisStreaming(false);
+    visKeepSolutionMsgIdRef.current = null;
     setSelectedIncidentNumber(null);
     setPanelTab("Chat");
     onChatActiveChange?.(false);
@@ -191,7 +214,15 @@ export function WorkspaceView({
     if (panelTab === "Chat") {
       endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
-  }, [panelTab, detail?.messages.length, streamText, liveTools.length, liveActivities.length, liveActions.length]);
+  }, [
+    panelTab,
+    detail?.messages.length,
+    streamText,
+    liveTools.length,
+    liveActivities.length,
+    liveActions.length,
+    visPickerTurn,
+  ]);
 
   useEffect(() => {
     setMascotWorking("workspace", streaming);
@@ -229,6 +260,9 @@ export function WorkspaceView({
     setLiveSessionPerms([]);
     setStreamError(null);
     setStreaming(false);
+    setVisPickerTurn(null);
+    setVisStreaming(false);
+    visKeepSolutionMsgIdRef.current = null;
     setSelectedIncidentNumber(null);
     setPanelTab("Chat");
     onChatActiveChange?.(false);
@@ -275,6 +309,16 @@ export function WorkspaceView({
       if (data.artifact) setLiveArtifacts((prev) => [...prev, data.artifact as Artifact]);
       if (
         status === "ok" &&
+        (toolName === "generate_solution_visual" ||
+          toolName === "generate_html_dashboard" ||
+          toolName === "update_html_dashboard" ||
+          toolName === "generate_html_presentation")
+      ) {
+        setVisRefreshKey((n) => n + 1);
+        focusResultTab("Visualize");
+      }
+      if (
+        status === "ok" &&
         (toolName === "config_onboard_app" ||
           toolName === "config_offboard_app" ||
           toolName === "config_onboard_team" ||
@@ -306,7 +350,15 @@ export function WorkspaceView({
         );
       }
     } else if (event === "done") {
-      if (data.message_id) setSelectedMsgId(Number(data.message_id));
+      const keepId = visKeepSolutionMsgIdRef.current;
+      if (keepId) {
+        setSelectedMsgId(keepId);
+        setVisRefreshKey((n) => n + 1);
+        focusResultTab("Visualize");
+        visKeepSolutionMsgIdRef.current = null;
+      } else if (data.message_id) {
+        setSelectedMsgId(Number(data.message_id));
+      }
       if (Array.isArray(data.session_permissions)) {
         setLiveSessionPerms(data.session_permissions as string[]);
       }
@@ -315,13 +367,37 @@ export function WorkspaceView({
     }
   }
 
-  async function sendPrompt(prompt: string, modeOverride?: CopilotMode, agentOverride?: string, files?: File[]) {
+  async function sendPrompt(
+    prompt: string,
+    modeOverride?: CopilotMode,
+    agentOverride?: string,
+    files?: File[],
+    options?: { keepSolutionFocus?: boolean },
+  ) {
     if (streaming) return;
     const effectiveText = prompt.trim() || (files?.length ? "Analyze the attached screenshot(s) and file(s)." : "");
     if (!effectiveText && !files?.length) return;
     const effectiveMode = modeOverride ?? mode;
     const effectiveAgent = agentOverride ?? agentSlug;
     const agentObj = agents.find((a) => a.slug === effectiveAgent);
+
+    // If invoking Visualizer Agent while a solution turn already exists in this conversation,
+    // keep Solution Overview pinned to that solution while Visualize renders the live graphic!
+    const priorSolutionPair = [...pairs]
+      .reverse()
+      .find((p) => p.assistantMsg && (p.assistantMsg.meta?.agent_slug || "prime") !== "visualizer");
+    const keepSolution =
+      Boolean(options?.keepSolutionFocus || (effectiveAgent === "visualizer" && priorSolutionPair?.assistantMsg?.id));
+    if (keepSolution && priorSolutionPair?.assistantMsg?.id) {
+      visKeepSolutionMsgIdRef.current = selectedMsgId ?? priorSolutionPair.assistantMsg.id;
+      setVisStreaming(true);
+      focusResultTab("Visualize");
+    } else {
+      visKeepSolutionMsgIdRef.current = null;
+      setVisStreaming(false);
+    }
+
+    setVisPickerTurn(null);
     setPanelTab("Chat");
     setInput("");
     setStreamError(null);
@@ -372,6 +448,7 @@ export function WorkspaceView({
       }
     } finally {
       setStreaming(false);
+      setVisStreaming(false);
       setLivePrompt(null);
       setLiveAttachments([]);
       setLiveMode(null);
@@ -455,9 +532,123 @@ export function WorkspaceView({
   const sessionPermissions =
     liveSessionPerms.length > 0 ? liveSessionPerms : (detail?.conversation.session_permissions ?? []);
 
+  // Resolve latest visualization HTML file across live stream, saved messages, and session files
+  const resolvedConversationVisual = (() => {
+    const unwrapFile = (data: unknown): SessionFile | null => {
+      if (!data || typeof data !== "object") return null;
+      const rec = data as Record<string, unknown>;
+      const cand = (rec.file && typeof rec.file === "object" ? rec.file : rec) as Partial<SessionFile>;
+      if (typeof cand.id === "number" && typeof cand.preview_url === "string") return cand as SessionFile;
+      return null;
+    };
+    const pickVisFromArtifacts = (arts: Artifact[] | undefined) => {
+      if (!arts?.length) return null;
+      for (let i = arts.length - 1; i >= 0; i--) {
+        const a = arts[i];
+        if (a.kind === "html_preview" && a.data) {
+          const d = a.data as { file?: SessionFile; filename?: string; category?: string; visual_type?: string };
+          const sf = unwrapFile(d);
+          if (sf && (d.category === "visualization" || (d.filename || sf.filename || "").toLowerCase().includes("visual"))) {
+            return { file: sf, visualType: d.visual_type };
+          }
+        }
+      }
+      for (let i = arts.length - 1; i >= 0; i--) {
+        const a = arts[i];
+        if (a.kind === "html_preview" && a.data) {
+          const d = a.data as { file?: SessionFile; visual_type?: string };
+          const sf = unwrapFile(d);
+          if (sf) return { file: sf, visualType: d.visual_type };
+        }
+      }
+      return null;
+    };
+
+    const fromLive = pickVisFromArtifacts(liveArtifacts);
+    if (fromLive) return fromLive;
+
+    const msgs = detail?.messages ?? [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const hit = pickVisFromArtifacts(msgs[i].meta?.artifacts);
+      if (hit) return hit;
+    }
+
+    const htmlFile = [...(detail?.files ?? [])]
+      .reverse()
+      .find((f) => f.filename.toLowerCase().endsWith(".html") || f.mime_type === "text/html");
+    if (htmlFile) return { file: htmlFile, visualType: undefined };
+    return { file: null as SessionFile | null, visualType: undefined as string | undefined };
+  })();
+
+  function requestVisualization(turn: ActiveTurnView) {
+    setPanelTab("Chat");
+    setVisPickerTurn(turn);
+    onMode("Agent");
+    onAgentSlug("visualizer");
+  }
+
+  function launchVisualization(choice: "auto" | "sequence" | "flowchart" | "infographic") {
+    const target = visPickerTurn;
+    if (!target || streaming) return;
+    const stylePrompts: Record<typeof choice, string> = {
+      auto: "Choose the best MermaidJS + GSAP visualization for the solution above and generate it in solution-visual.html.",
+      sequence:
+        "Create an interactive MermaidJS + GSAP Sequence Diagram for the solution above (visual_type='sequence', filename='solution-visual.html').",
+      flowchart:
+        "Create an interactive MermaidJS + GSAP Flowchart for the solution above (visual_type='flowchart', filename='solution-visual.html').",
+      infographic:
+        "Create an interactive GSAP Animated Infographic for the solution above (visual_type='infographic', filename='solution-visual.html').",
+    };
+
+    onMode("Agent");
+    onAgentSlug("visualizer");
+    void sendPrompt(stylePrompts[choice], "Agent", "visualizer", undefined, { keepSolutionFocus: true });
+  }
+
   // Compute what shows in the Main Left Area
   let activeTurn: ActiveTurnView | null = null;
-  if (streaming || livePrompt || streamText || liveActions.length > 0 || streamError) {
+  const chosenSavedPair =
+    pairs.length > 0
+      ? (selectedMsgId
+          ? pairs.find(
+              (p) =>
+                p.assistantMsg?.id === selectedMsgId ||
+                p.metaMsg?.id === selectedMsgId ||
+                p.userMsg.id === selectedMsgId,
+            )
+          : null) ??
+        [...pairs]
+          .reverse()
+          .find((p) => p.assistantMsg && (p.assistantMsg.meta?.agent_slug || "prime") !== "visualizer") ??
+        pairs[pairs.length - 1]
+      : null;
+
+  if (visStreaming && chosenSavedPair) {
+    // Keep the grounded Solution Overview intact while Visualizer Agent builds in the sidebar & Visualize tab!
+    const meta = chosenSavedPair.assistantMsg?.meta ?? chosenSavedPair.metaMsg?.meta ?? {};
+    activeTurn = {
+      prompt: chosenSavedPair.userMsg.content,
+      content: chosenSavedPair.assistantMsg?.content ?? "",
+      mode: (meta.mode ?? chosenSavedPair.userMsg.meta?.mode ?? mode) as CopilotMode,
+      model: meta.model ?? chosenSavedPair.userMsg.meta?.model ?? model,
+      agent: meta.agent ?? chosenSavedPair.userMsg.meta?.agent ?? activeAgentObj?.name ?? "Prime",
+      agentSlug: meta.agent_slug ?? chosenSavedPair.userMsg.meta?.agent_slug ?? agentSlug,
+      skill:
+        meta.skill ??
+        (app ? `App Skill · ${app.name}` : team ? `Private Team Skill · ${team.name}` : "Global Public Skill"),
+      file: meta.file ?? "",
+      diagram: meta.diagram ?? [],
+      toolTrace: meta.tool_trace ?? [],
+      activities: meta.activities ?? [],
+      todo: meta.todo ?? null,
+      sessionPermissions,
+      artifacts: [...(meta.artifacts ?? []), ...liveArtifacts],
+      actions: chosenSavedPair.actions,
+      files: detail?.files ?? [],
+      streaming: true,
+      error: streamError,
+    };
+  } else if (streaming || livePrompt || streamText || liveActions.length > 0 || streamError) {
     const lastUserPrompt = livePrompt ?? pairs[pairs.length - 1]?.userMsg.content ?? "Investigating…";
     const activeMode = liveMode ?? mode;
     activeTurn = {
@@ -468,12 +659,8 @@ export function WorkspaceView({
       agent: liveAgentName ?? activeAgentObj?.name ?? "Prime",
       agentSlug,
       skill: app ? `App Skill · ${app.name}` : team ? `Private Team Skill · ${team.name}` : "Global Public Skill",
-      file: activeMode === "Plan" ? "plan.md" : "operations-summary.md",
-      diagram: [
-        liveAgentName ?? activeAgentObj?.name ?? "Prime",
-        ...liveTools.map((t) => `${t.agent || t.source}: ${t.tool.replace(/_/g, " ")}`),
-        activeMode === "Plan" ? "plan.md" : "Formatted Output",
-      ],
+      file: "",
+      diagram: [],
       toolTrace: liveTools,
       activities: liveActivities,
       todo: liveTodo,
@@ -484,35 +671,32 @@ export function WorkspaceView({
       streaming,
       error: streamError,
     };
-  } else if (pairs.length > 0) {
-    const chosen =
-      (selectedMsgId
-        ? pairs.find(
-            (p) =>
-              p.assistantMsg?.id === selectedMsgId ||
-              p.metaMsg?.id === selectedMsgId ||
-              p.userMsg.id === selectedMsgId,
-          )
-        : null) ?? pairs[pairs.length - 1];
-    const meta = chosen.assistantMsg?.meta ?? chosen.metaMsg?.meta ?? {};
+  } else if (chosenSavedPair) {
+    const meta = chosenSavedPair.assistantMsg?.meta ?? chosenSavedPair.metaMsg?.meta ?? {};
+    // Collect browser frames & files across conversation so Visualize/Browser stay synced
+    const extraBrowserFrames = (detail?.messages ?? []).flatMap((m) =>
+      m.id === chosenSavedPair.assistantMsg?.id
+        ? []
+        : (m.meta?.artifacts ?? []).filter((a) => a.kind === "browser_frame"),
+    );
     activeTurn = {
-      prompt: chosen.userMsg.content,
-      content: chosen.assistantMsg?.content ?? "",
-      mode: (meta.mode ?? chosen.userMsg.meta?.mode ?? mode) as CopilotMode,
-      model: meta.model ?? chosen.userMsg.meta?.model ?? model,
-      agent: meta.agent ?? chosen.userMsg.meta?.agent ?? activeAgentObj?.name ?? "Prime",
-      agentSlug: meta.agent_slug ?? chosen.userMsg.meta?.agent_slug ?? agentSlug,
+      prompt: chosenSavedPair.userMsg.content,
+      content: chosenSavedPair.assistantMsg?.content ?? "",
+      mode: (meta.mode ?? chosenSavedPair.userMsg.meta?.mode ?? mode) as CopilotMode,
+      model: meta.model ?? chosenSavedPair.userMsg.meta?.model ?? model,
+      agent: meta.agent ?? chosenSavedPair.userMsg.meta?.agent ?? activeAgentObj?.name ?? "Prime",
+      agentSlug: meta.agent_slug ?? chosenSavedPair.userMsg.meta?.agent_slug ?? agentSlug,
       skill:
         meta.skill ??
         (app ? `App Skill · ${app.name}` : team ? `Private Team Skill · ${team.name}` : "Global Public Skill"),
-      file: meta.file ?? (meta.mode === "Plan" ? "plan.md" : "operations-summary.md"),
-      diagram: meta.diagram ?? [meta.agent ?? "Prime", meta.mode ?? mode, meta.file ?? "Formatted Output"],
+      file: meta.file ?? "",
+      diagram: meta.diagram ?? [],
       toolTrace: meta.tool_trace ?? [],
       activities: meta.activities ?? [],
       todo: meta.todo ?? null,
       sessionPermissions,
-      artifacts: meta.artifacts ?? [],
-      actions: chosen.actions,
+      artifacts: [...(meta.artifacts ?? []), ...extraBrowserFrames],
+      actions: chosenSavedPair.actions,
       files: detail?.files ?? [],
       streaming: false,
       error: null,
@@ -545,7 +729,7 @@ export function WorkspaceView({
       className="workspace-split"
       style={{ ["--copilot-w" as string]: `${copilotSidebar.width}px` } as CSSProperties}
     >
-      {/* LEFT MAIN AREA: Page 10 Result View when a response starts building; Page 8 Incident Board otherwise */}
+      {/* LEFT MAIN AREA: Solution Workspace when a response starts building; Incident Board otherwise */}
       <section className="workspace-main dot-canvas" aria-label="Application operations main area">
         {activeTurn ? (
           <ResultView
@@ -557,6 +741,12 @@ export function WorkspaceView({
             onTogglePin={detail ? togglePin : undefined}
             onStartOver={startOver}
             onDecideAction={decideAction}
+            visualizationFile={resolvedConversationVisual.file}
+            visualizationType={resolvedConversationVisual.visualType}
+            visualRefreshKey={visRefreshKey}
+            requestedTab={requestedTab}
+            requestedTabSeq={requestedTabSeq}
+            onRequestVisualization={requestVisualization}
           />
         ) : app ? (
           <>
@@ -966,7 +1156,7 @@ export function WorkspaceView({
       <SidebarResizeHandle label="Resize Command Center Copilot sidebar" {...copilotSidebar} />
 
       {/* RIGHT COPILOT SIDEBAR: Command Center */}
-      <aside className="copilot-panel" aria-label="Command Center sidebar">
+      <aside ref={sidebarPanelRef} className="copilot-panel" aria-label="Command Center sidebar">
         <div className="copilot-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <div>
@@ -1021,7 +1211,7 @@ export function WorkspaceView({
                   <p style={{ fontSize: 13, color: "var(--slate)", maxWidth: 310 }}>
                     {selectedIncident
                       ? `Prime will work toward solving ${selectedIncident.number}: ${selectedIncident.short_description}`
-                      : "Ask a question, create a plan.md in Plan mode, or investigate & propose ServiceNow updates in Agent mode."}
+                      : "Ask a question, draft an execution plan in Plan mode, or investigate & automate operations in Agent mode."}
                   </p>
                   <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 6, marginTop: 4 }}>
                     {selectedIncident ? (
@@ -1127,46 +1317,62 @@ export function WorkspaceView({
                 </div>
               ) : null}
 
-              {pairs.map((p) => (
-                <div key={p.userMsg.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {p.userMsg.meta?.attachments?.length ? (
-                    <div style={{ alignSelf: "flex-end", maxWidth: "88%" }}>
-                      <UserAttachmentsStrip attachments={p.userMsg.meta.attachments} />
-                    </div>
-                  ) : null}
-                  <div className="chat-user-bubble">{p.userMsg.content}</div>
-                  {p.assistantMsg ? (
-                    <div className="chat-assistant-block">
-                      <div className="chat-assistant-head">
-                        <span className="tile-icon" style={{ width: 20, height: 20, borderRadius: 6 }}>
-                          <Icon name="sparkle" size={11} />
-                        </span>
-                        <strong>{p.assistantMsg.meta?.agent || "Prime"}</strong>
-                        <span>
-                          {p.assistantMsg.meta?.mode ?? "Agent"}
-                        </span>
+              {pairs.map((p) => {
+                const isVisTurn =
+                  p.assistantMsg?.meta?.agent_slug === "visualizer" ||
+                  (p.assistantMsg?.meta?.artifacts ?? []).some(
+                    (a) => a.kind === "html_preview" && (a.data as { category?: string } | undefined)?.category === "visualization",
+                  );
+                return (
+                  <div key={p.userMsg.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {p.userMsg.meta?.attachments?.length ? (
+                      <div style={{ alignSelf: "flex-end", maxWidth: "88%" }}>
+                        <UserAttachmentsStrip attachments={p.userMsg.meta.attachments} />
                       </div>
-                      <div className="chat-assistant-body">
-                        <p style={{ display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                          {p.assistantMsg.content.replace(/[#*`>]/g, "").slice(0, 220)}
-                        </p>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          style={{ padding: "0 4px", height: 28, marginTop: 6 }}
-                          onClick={() => setSelectedMsgId(p.assistantMsg!.id)}
-                        >
-                          View full output <Icon name="arrow" size={13} />
-                        </button>
+                    ) : null}
+                    <div className="chat-user-bubble">
+                      {p.userMsg.content.length > 260 ? `${p.userMsg.content.slice(0, 260)}…` : p.userMsg.content}
+                    </div>
+                    {p.assistantMsg ? (
+                      <div className="chat-assistant-block">
+                        <div className="chat-assistant-head">
+                          <span className="tile-icon" style={{ width: 20, height: 20, borderRadius: 6 }}>
+                            <Icon name={isVisTurn ? "layout" : "sparkle"} size={11} />
+                          </span>
+                          <strong>{p.assistantMsg.meta?.agent || "Prime"}</strong>
+                          <span>
+                            {p.assistantMsg.meta?.mode ?? "Agent"}
+                          </span>
+                        </div>
+                        <div className="chat-assistant-body">
+                          <p style={{ display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                            {p.assistantMsg.content.replace(/[#*`>]/g, "").slice(0, 220)}
+                          </p>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: "0 4px", height: 28, marginTop: 6 }}
+                            onClick={() => {
+                              if (isVisTurn) {
+                                focusResultTab("Visualize");
+                              } else {
+                                setSelectedMsgId(p.assistantMsg!.id);
+                                focusResultTab("Solution Overview");
+                              }
+                            }}
+                          >
+                            {isVisTurn ? "Open in Visualize" : "View solution"} <Icon name="arrow" size={13} />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ) : p.actions.some((a) => a.status === "pending") ? (
-                    <div className="pill pill-coral" style={{ alignSelf: "flex-start" }}>
-                      <Icon name="shield" size={13} /> Approval required in main panel
-                    </div>
-                  ) : null}
-                </div>
-              ))}
+                    ) : p.actions.some((a) => a.status === "pending") ? (
+                      <div className="pill pill-coral" style={{ alignSelf: "flex-start" }}>
+                        <Icon name="shield" size={13} /> Approval required in main panel
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
 
               {livePrompt && pairs[pairs.length - 1]?.userMsg.content !== livePrompt ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1175,10 +1381,148 @@ export function WorkspaceView({
                       <UserAttachmentsStrip attachments={liveAttachments} />
                     </div>
                   ) : null}
-                  <div className="chat-user-bubble">{livePrompt}</div>
-                  <div className="chat-assistant-body" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <Icon name="loader" size={14} className="spin" />
-                    <span>Building response in main panel…</span>
+                  <div className="chat-user-bubble">
+                    {livePrompt.length > 260 ? `${livePrompt.slice(0, 260)}…` : livePrompt}
+                  </div>
+                  {visStreaming ? (
+                    <div className="chat-assistant-block">
+                      <div className="chat-assistant-head">
+                        <span className="tile-icon" style={{ width: 20, height: 20, borderRadius: 6 }}>
+                          <Icon name="layout" size={11} />
+                        </span>
+                        <strong>Visualizer Agent</strong>
+                        <span>MermaidJS + GSAP</span>
+                      </div>
+                      <CopilotActivityTimeline
+                        activities={liveActivities}
+                        streaming={streaming}
+                        agentName="Visualizer Agent"
+                        compact
+                      />
+                    </div>
+                  ) : (
+                    <div className="chat-assistant-body" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Icon name="loader" size={14} className="spin" />
+                      <span>Building solution in main panel…</span>
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Interactive Guided Question Card when user clicks "Generate Visualization" */}
+              {visPickerTurn && !streaming ? (
+                <div className="sidebar-vis-card" role="region" aria-label="Visualizer Agent visual style picker">
+                  <div className="sidebar-vis-head">
+                    <span className="sidebar-vis-badge">
+                      <Icon name="layout" size={14} /> Visualizer Agent · MermaidJS + GSAP
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      style={{ width: 24, height: 24 }}
+                      aria-label="Close visual picker"
+                      onClick={() => setVisPickerTurn(null)}
+                    >
+                      <Icon name="close" size={12} />
+                    </button>
+                  </div>
+
+                  <p className="sidebar-vis-question">
+                    Which visualization would you like me to build for this solution?
+                  </p>
+
+                  <div className="sidebar-vis-options">
+                    <button
+                      type="button"
+                      className="sidebar-vis-opt is-recommended"
+                      onClick={() => launchVisualization("auto")}
+                    >
+                      <span className="sidebar-vis-opt-icon">
+                        <Icon name="sparkle" size={14} />
+                      </span>
+                      <span>
+                        <span className="sidebar-vis-opt-title">Let Prime Decide (Recommended)</span>
+                        <span className="sidebar-vis-opt-sub">
+                          Visualizer Agent picks the ideal MermaidJS + GSAP layout for this solution
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="sidebar-vis-opt"
+                      onClick={() => launchVisualization("sequence")}
+                    >
+                      <span className="sidebar-vis-opt-icon">
+                        <Icon name="activity" size={14} />
+                      </span>
+                      <span>
+                        <span className="sidebar-vis-opt-title">Sequence Diagram</span>
+                        <span className="sidebar-vis-opt-sub">
+                          Animated actor &amp; service interaction timeline showing root cause &amp; fix
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="sidebar-vis-opt"
+                      onClick={() => launchVisualization("flowchart")}
+                    >
+                      <span className="sidebar-vis-opt-icon">
+                        <Icon name="layers" size={14} />
+                      </span>
+                      <span>
+                        <span className="sidebar-vis-opt-title">Flowchart</span>
+                        <span className="sidebar-vis-opt-sub">
+                          Decision tree &amp; end-to-end remediation workflow diagram
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="sidebar-vis-opt"
+                      onClick={() => launchVisualization("infographic")}
+                    >
+                      <span className="sidebar-vis-opt-icon">
+                        <Icon name="layout" size={14} />
+                      </span>
+                      <span>
+                        <span className="sidebar-vis-opt-title">Animated Infographic</span>
+                        <span className="sidebar-vis-opt-sub">
+                          GSAP KPI stat counters, workflow stage cards &amp; executive highlights
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="sidebar-vis-opt"
+                      onClick={() => {
+                        setVisPickerTurn(null);
+                        onMode("Agent");
+                        onAgentSlug("visualizer");
+                        setInput("Visualize this solution as: ");
+                        window.setTimeout(() => {
+                          const ta = sidebarPanelRef.current?.querySelector<HTMLTextAreaElement>("textarea");
+                          if (ta) {
+                            ta.focus();
+                            ta.setSelectionRange(ta.value.length, ta.value.length);
+                          }
+                        }, 40);
+                      }}
+                    >
+                      <span className="sidebar-vis-opt-icon">
+                        <Icon name="chat" size={14} />
+                      </span>
+                      <span>
+                        <span className="sidebar-vis-opt-title">Describe custom visual…</span>
+                        <span className="sidebar-vis-opt-sub">
+                          Tell Visualizer Agent the exact diagram, actors, or story you want
+                        </span>
+                      </span>
+                    </button>
                   </div>
                 </div>
               ) : null}
