@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
 } from "react";
 import {
@@ -49,6 +50,7 @@ import type {
 import { ConnectorLibraryModal } from "../components/ConnectorLibraryModal";
 import { Icon, type Glyph } from "../components/Icons";
 import { Modal } from "../components/Modal";
+import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
 import { CopilotActivityTimeline, CopilotTodoCard } from "../components/ResultView";
 import { VaultModal } from "../components/VaultModal";
 
@@ -810,6 +812,14 @@ function AppConfigStudioInner({
   const [streamTools, setStreamTools] = useState<{ id: string; tool: string; status: "running" | "ok" | "error" }[]>([]);
   const [streamActivities, setStreamActivities] = useState<AgentActivityItem[]>([]);
   const [streamTodo, setStreamTodo] = useState<TodoPlanState | null>(null);
+  const sidePanelResize = useResizableSidebar({
+    storageKey: "optimus-sidebar-w:config",
+    defaultWidth: 400,
+    minWidth: 320,
+    maxWidth: 740,
+    maxViewportRatio: 0.58,
+    minLeftWidth: 380,
+  });
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -1849,7 +1859,10 @@ function AppConfigStudioInner({
   /* ---------------- Render ------------------------------------------------- */
 
   return (
-    <div className="config-workbench config-workbench-compact">
+    <div
+      className="config-workbench config-workbench-compact"
+      style={{ ["--copilot-w" as string]: `${sidePanelResize.width}px` } as CSSProperties}
+    >
       {/* LEFT: Compact Full-Height Interactive ReactFlow Canvas (No App Bar, No Redundant Header Bar) */}
       <section className="config-canvas-pane">
         {/* Minimal 42px Breadcrumb Bar — Save & Vault live inside the Canvas! */}
@@ -2029,6 +2042,8 @@ function AppConfigStudioInner({
           )}
         </div>
       </section>
+
+      <SidebarResizeHandle label="Resize Configuration Copilot sidebar" {...sidePanelResize} />
 
       {/* RIGHT: Inspector & Powered-Up Prime Copilot with Builder Toolbar */}
       <aside className="config-sidepanel">

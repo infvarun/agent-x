@@ -1429,11 +1429,11 @@ dialog.modal-dialog[open]::backdrop {
   background: var(--coral-dark);
 }
 
-/* --- Workspace Split Layout (Pinned Copilot Panel) --- */
+/* --- Workspace Split Layout (Resizable Copilot Panel) --- */
 .workspace-split {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(340px, 32vw, 440px);
+  grid-template-columns: minmax(0, 1fr) 8px var(--copilot-w, 400px);
   grid-template-rows: minmax(0, 1fr);
   height: calc(100vh - var(--header-h));
   max-height: calc(100vh - var(--header-h));
@@ -5561,7 +5561,7 @@ dialog.modal-dialog::backdrop {
 .config-workbench-compact {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 392px;
+  grid-template-columns: minmax(0, 1fr) 8px var(--copilot-w, 400px);
   height: calc(100vh - var(--header-h));
   max-height: calc(100vh - var(--header-h));
   width: 100%;
@@ -6087,10 +6087,90 @@ dialog.modal-dialog::backdrop {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 7fr) minmax(340px, 3fr);
+  grid-template-columns: minmax(0, 1fr) 8px var(--copilot-w, 420px);
   padding-left: 78px;
   overflow: hidden;
   background: var(--canvas);
+}
+
+/* ==========================================================================
+   VS Code / Linear-Style Resizable Copilot Sidebar Divider (Mouse & Trackpad)
+   ========================================================================== */
+.sidebar-resize-handle {
+  position: relative;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-soft);
+  z-index: 12;
+  transition: background-color 140ms ease;
+}
+
+.sidebar-resize-handle::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--hairline);
+  transition: width 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.sidebar-resize-grip {
+  position: relative;
+  z-index: 1;
+  width: 3px;
+  height: 30px;
+  border-radius: 999px;
+  background: var(--hairline-strong);
+  opacity: 0.45;
+  transition: opacity 150ms ease, height 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+
+.sidebar-resize-handle:hover,
+.sidebar-resize-handle:focus-visible,
+.sidebar-resize-handle.is-dragging {
+  background: rgba(0, 0, 201, 0.055);
+  outline: none;
+}
+
+.sidebar-resize-handle:hover::before,
+.sidebar-resize-handle:focus-visible::before,
+.sidebar-resize-handle.is-dragging::before {
+  width: 2px;
+  background: var(--pfizer);
+  box-shadow: 0 0 8px rgba(0, 0, 201, 0.3);
+}
+
+.sidebar-resize-handle:hover .sidebar-resize-grip,
+.sidebar-resize-handle:focus-visible .sidebar-resize-grip,
+.sidebar-resize-handle.is-dragging .sidebar-resize-grip {
+  opacity: 1;
+  height: 44px;
+  background: var(--pfizer);
+}
+
+body.is-resizing-pane {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.is-resizing-pane iframe,
+body.is-resizing-pane .react-flow {
+  pointer-events: none !important;
+}
+
+@media (max-width: 1080px) {
+  .sidebar-resize-handle {
+    display: none;
+  }
 }
 
 .html-preview-pane {

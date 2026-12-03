@@ -145,152 +145,157 @@ export const InteractiveMascot = memo(function InteractiveMascot({
     });
   }, [reactive]);
 
-  // Pose transitions & sideways laptop typing loop driven by mood
+  const isWorking = mood === "working";
+  const isHappy = mood === "happy";
+  const prevWorkingRef = useRef(isWorking);
+
+  // Pose transitions & calm sideways laptop typing loop — strictly keyed on `isWorking`
+  // so idle <-> reading focus/blur transitions NEVER touch or flash the laptop group!
   useGSAP(
     () => {
       const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const isWorking = mood === "working";
-      const isHappy = mood === "happy";
+      const wasWorking = prevWorkingRef.current;
+      prevWorkingRef.current = isWorking;
 
       if (isWorking) {
-        // Swivel front bear-bot out -> reveal sideways 3/4-profile laptop bear-bot
-        gsap.to(frontGroupRef.current, {
-          autoAlpha: 0,
-          scaleX: 0.45,
-          x: -10,
-          duration: reduced ? 0.01 : 0.24,
-          ease: "power2.in",
-          transformOrigin: "50% 50%",
-        });
+        gsap.set(frontGroupRef.current, { autoAlpha: 0 });
         gsap.fromTo(
           workGroupRef.current,
-          { autoAlpha: 0, scaleX: 0.65, x: 10 },
+          { autoAlpha: 0, scale: 0.92, x: 6 },
           {
             autoAlpha: 1,
-            scaleX: 1,
+            scale: 1,
             x: 0,
-            duration: reduced ? 0.01 : 0.34,
-            delay: reduced ? 0 : 0.14,
-            ease: "back.out(1.6)",
+            duration: reduced ? 0.01 : 0.42,
+            ease: "power3.out",
             transformOrigin: "50% 55%",
           },
         );
 
         if (!reduced) {
-          // Rapid alternating paw typing on laptop keyboard
+          // Calm, smooth, unhurried alternating paw typing on the laptop keyboard
           gsap.to(".pm-paw-left", {
-            y: -2.8,
-            rotation: -7,
-            duration: 0.13,
-            ease: "power1.inOut",
+            y: -1.7,
+            rotation: -3.8,
+            duration: 0.36,
+            ease: "sine.inOut",
             repeat: -1,
             yoyo: true,
             transformOrigin: "20% 70%",
           });
           gsap.to(".pm-paw-right", {
-            y: -2.9,
-            rotation: -9,
-            duration: 0.13,
-            delay: 0.065,
-            ease: "power1.inOut",
+            y: -1.8,
+            rotation: -4.2,
+            duration: 0.36,
+            delay: 0.18,
+            ease: "sine.inOut",
             repeat: -1,
             yoyo: true,
             transformOrigin: "20% 70%",
           });
 
-          // Focused head typing bob & tiny nod
+          // Relaxed breathing head sway while concentrating
           gsap.to(".pm-work-head", {
-            y: 1.6,
-            rotation: 2.6,
-            duration: 0.46,
+            y: 1.1,
+            rotation: 1.6,
+            duration: 1.55,
             ease: "sine.inOut",
             repeat: -1,
             yoyo: true,
             transformOrigin: "45% 75%",
           });
 
-          // Eyes rapidly scanning code/data on laptop screen
+          // Smooth unhurried reading scan across the laptop screen
           const scanTl = gsap.timeline({ repeat: -1 });
           scanTl
-            .to(".pm-work-eyes", { x: 2.4, y: -0.4, duration: 0.42, ease: "power1.inOut" })
-            .to(".pm-work-eyes", { x: -0.9, y: 0.9, duration: 0.16, ease: "power2.out" })
-            .to(".pm-work-eyes", { x: 2.8, y: 0.7, duration: 0.48, ease: "power1.inOut" })
-            .to(".pm-work-eyes", { x: -1.1, y: -0.2, duration: 0.15, ease: "power2.out" });
+            .to(".pm-work-eyes", { x: 2.1, y: -0.2, duration: 1.15, ease: "sine.inOut" })
+            .to(".pm-work-eyes", { x: -0.7, y: 0.5, duration: 0.52, ease: "sine.inOut" })
+            .to(".pm-work-eyes", { x: 2.3, y: 0.4, duration: 1.3, ease: "sine.inOut" })
+            .to(".pm-work-eyes", { x: -0.8, y: -0.1, duration: 0.48, ease: "sine.inOut" });
 
-          // Soft pulsing cyan screen light cone reflected onto visor
-          gsap.to(".pm-screen-glow", {
-            opacity: 0.85,
-            duration: 0.75,
-            ease: "sine.inOut",
-            repeat: -1,
-            yoyo: true,
-          });
+          // Soft calm cyan glow breathing onto Prime's visor
+          gsap.fromTo(
+            ".pm-screen-glow",
+            { opacity: 0.36 },
+            {
+              opacity: 0.66,
+              duration: 2.2,
+              ease: "sine.inOut",
+              repeat: -1,
+              yoyo: true,
+            },
+          );
 
-          // Tiny rising code/spark particles from the laptop screen
+          // Gentle slow upward drift for tiny data sparks above the screen
           gsap.utils.toArray<SVGElement>(".pm-spark").forEach((sp, i) => {
             gsap.fromTo(
               sp,
-              { y: 2, x: 0, opacity: 0, scale: 0.5, transformOrigin: "center" },
+              { y: 2, x: 0, opacity: 0, scale: 0.55, transformOrigin: "center" },
               {
-                y: -15 - i * 2,
-                x: (i - 1) * 3.5,
-                opacity: 0.9,
-                scale: 1,
-                duration: 0.95 + i * 0.18,
-                delay: i * 0.34,
-                ease: "power1.out",
+                y: -13 - i * 2,
+                x: (i - 1) * 3,
+                duration: 2.45 + i * 0.35,
+                delay: i * 0.85,
+                ease: "sine.out",
                 repeat: -1,
-                repeatDelay: 0.25,
+                repeatDelay: 0.55,
                 keyframes: [
-                  { opacity: 0, scale: 0.4, duration: 0 },
-                  { opacity: 0.92, scale: 1.05, duration: 0.35 },
-                  { opacity: 0, scale: 0.65, duration: 0.6 },
+                  { opacity: 0, scale: 0.5, duration: 0 },
+                  { opacity: 0.72, scale: 0.98, duration: 0.85 },
+                  { opacity: 0, scale: 0.68, duration: 1.6 },
                 ],
               },
             );
           });
         }
       } else {
-        // Hide sideways laptop -> swivel smoothly back to front-facing bear-bot
-        gsap.to(workGroupRef.current, {
-          autoAlpha: 0,
-          scaleX: 0.6,
-          duration: reduced ? 0.01 : 0.2,
-          ease: "power2.in",
-          transformOrigin: "50% 55%",
-        });
-        gsap.to(frontGroupRef.current, {
-          autoAlpha: 1,
-          scaleX: 1,
-          x: 0,
-          duration: reduced ? 0.01 : 0.34,
-          delay: reduced ? 0 : 0.08,
-          ease: "back.out(1.7)",
-          transformOrigin: "50% 50%",
-        });
-
-        if (isHappy && !reduced && frontHeadRef.current) {
+        // Strictly keep laptop hidden; only animate front arrival when returning from working
+        gsap.set(workGroupRef.current, { autoAlpha: 0 });
+        if (wasWorking && !reduced) {
           gsap.fromTo(
-            frontHeadRef.current,
-            { y: 0, scale: 1 },
+            frontGroupRef.current,
+            { autoAlpha: 0, scale: 0.92 },
             {
-              y: -5,
-              scale: 1.07,
-              duration: 0.22,
-              ease: "power2.out",
-              yoyo: true,
-              repeat: 1,
+              autoAlpha: 1,
+              scale: 1,
+              x: 0,
+              duration: 0.38,
+              ease: "power3.out",
               transformOrigin: "50% 50%",
             },
           );
+        } else {
+          gsap.set(frontGroupRef.current, { autoAlpha: 1, scale: 1, x: 0 });
         }
       }
     },
-    { scope: rootRef, dependencies: [mood], revertOnUpdate: true },
+    { scope: rootRef, dependencies: [isWorking], revertOnUpdate: true },
+  );
+
+  // Brief gentle celebratory nod right after processing completes (never touches laptop group)
+  useGSAP(
+    () => {
+      if (!isHappy) return;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reduced || !frontHeadRef.current) return;
+      gsap.fromTo(
+        frontHeadRef.current,
+        { y: 0, scale: 1 },
+        {
+          y: -3.5,
+          scale: 1.05,
+          duration: 0.32,
+          ease: "sine.inOut",
+          yoyo: true,
+          repeat: 1,
+          transformOrigin: "50% 50%",
+        },
+      );
+    },
+    { scope: rootRef, dependencies: [isHappy] },
   );
 
   // Subtle widening when working sideways on laptop so the bear-bot + laptop stay crisp & legible
-  const isWorking = mood === "working";
   const stageWidth = isWorking ? Math.round(size * 1.92) : Math.round(size * 1.12);
   const stageHeight = Math.round(size * 1.06);
 
@@ -380,7 +385,7 @@ export const InteractiveMascot = memo(function InteractiveMascot({
         </defs>
 
         {/* ===================== POSE A: FRONT-FACING (IDLE / READING / HAPPY) ===================== */}
-        <g ref={frontGroupRef} style={{ visibility: isWorking ? "hidden" : "visible" }}>
+        <g ref={frontGroupRef} style={{ visibility: isWorking ? "hidden" : "visible", opacity: isWorking ? 0 : 1 }}>
           <ellipse cx="60" cy="105" rx="34" ry="4.5" fill={`url(#${uid}-shadow)`} />
 
           <g className="pm-float">
@@ -493,7 +498,7 @@ export const InteractiveMascot = memo(function InteractiveMascot({
         </g>
 
         {/* ===================== POSE B: SIDEWAYS 3/4 PROFILE WORKING ON LAPTOP ===================== */}
-        <g ref={workGroupRef} style={{ visibility: isWorking ? "visible" : "hidden" }}>
+        <g ref={workGroupRef} style={{ visibility: isWorking ? "visible" : "hidden", opacity: isWorking ? 1 : 0 }}>
           {/* Subtle grounded desk shadow */}
           <ellipse cx="94" cy="91" rx="74" ry="5.5" fill={`url(#${uid}-shadow)`} />
 

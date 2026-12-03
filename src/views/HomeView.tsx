@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { apiGet, apiRequest, apiUploadForm, formatRelativeTime, streamSSE } from "../api";
 import type {
@@ -29,6 +29,7 @@ import { HomeAmbientBackdrop } from "../components/HomeAmbientBackdrop";
 import { HtmlPreviewPane } from "../components/HtmlPreviewPane";
 import { Icon } from "../components/Icons";
 import { Modal } from "../components/Modal";
+import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
 import { setMascotWorking } from "../lib/mascotBus";
 
 const SAMPLE_SLA_CSV = `Quarter,Region,Service,Availability_Pct,MTTR_Mins,Incidents_P1,Incidents_P2,SLA_Target_Pct,CSAT_Score
@@ -530,6 +531,14 @@ export function HomeView({
   const [splitOpen, setSplitOpen] = useState(true);
   const [activeHtmlFileId, setActiveHtmlFileId] = useState<number | null>(null);
   const [previewRevision, setPreviewRevision] = useState(0);
+  const splitSidebar = useResizableSidebar({
+    storageKey: "optimus-sidebar-w:home",
+    defaultWidth: 420,
+    minWidth: 320,
+    maxWidth: 780,
+    maxViewportRatio: 0.62,
+    minLeftWidth: 360,
+  });
 
   const isFirstComer = user.has_approved_team === false && !user.is_admin;
   void onOpenTeamOnboarding;
@@ -1165,17 +1174,27 @@ export function HomeView({
           </section>
         </div>
       ) : (
-        /* Active Homepage Chat Stage: 70/30 Live Preview Studio (Left 70% Preview · Right 30% Copilot) OR Centered Chat */
-        <div className={showSplitStudio ? "home-split-shell" : "home-chat-layout"}>
+        /* Active Homepage Chat Stage: Resizable Live Preview Studio (Left Preview · Right Copilot) OR Centered Chat */
+        <div
+          className={showSplitStudio ? "home-split-shell" : "home-chat-layout"}
+          style={
+            showSplitStudio
+              ? ({ ["--copilot-w" as string]: `${splitSidebar.width}px` } as CSSProperties)
+              : undefined
+          }
+        >
           {showSplitStudio ? (
-            <HtmlPreviewPane
-              htmlFiles={sessionHtmlFiles}
-              browserFrames={sessionBrowserFrames}
-              activeFileId={activeHtmlFileId}
-              refreshKey={previewRevision}
-              onSelectFile={setActiveHtmlFileId}
-              onClose={() => setSplitOpen(false)}
-            />
+            <>
+              <HtmlPreviewPane
+                htmlFiles={sessionHtmlFiles}
+                browserFrames={sessionBrowserFrames}
+                activeFileId={activeHtmlFileId}
+                refreshKey={previewRevision}
+                onSelectFile={setActiveHtmlFileId}
+                onClose={() => setSplitOpen(false)}
+              />
+              <SidebarResizeHandle label="Resize Prime Copilot sidebar" {...splitSidebar} />
+            </>
           ) : null}
 
           <div className={showSplitStudio ? "home-split-chat" : "home-chat-layout"}>

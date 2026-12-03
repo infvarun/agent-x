@@ -1,4 +1,4 @@
-import { lazy, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { apiGet, apiRequest, apiUploadForm, formatRelativeTime, streamSSE } from "../api";
 import type {
@@ -25,6 +25,7 @@ import type {
 } from "../types";
 import { Composer } from "../components/Composer";
 import { Icon } from "../components/Icons";
+import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
 import { ResultView, UserAttachmentsStrip, type ActiveTurnView } from "../components/ResultView";
 import { TelemetryChart } from "../components/TelemetryChart";
 import { setMascotWorking } from "../lib/mascotBus";
@@ -114,6 +115,14 @@ export function WorkspaceView({
   const [liveActions, setLiveActions] = useState<PendingAction[]>([]);
   const [liveSessionPerms, setLiveSessionPerms] = useState<string[]>([]);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const copilotSidebar = useResizableSidebar({
+    storageKey: "optimus-sidebar-w:workspace",
+    defaultWidth: 400,
+    minWidth: 320,
+    maxWidth: 740,
+    maxViewportRatio: 0.58,
+    minLeftWidth: 360,
+  });
 
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -532,7 +541,10 @@ export function WorkspaceView({
       : undefined;
 
   return (
-    <main className="workspace-split">
+    <main
+      className="workspace-split"
+      style={{ ["--copilot-w" as string]: `${copilotSidebar.width}px` } as CSSProperties}
+    >
       {/* LEFT MAIN AREA: Page 10 Result View when a response starts building; Page 8 Incident Board otherwise */}
       <section className="workspace-main dot-canvas" aria-label="Application operations main area">
         {activeTurn ? (
@@ -950,6 +962,8 @@ export function WorkspaceView({
           </div>
         )}
       </section>
+
+      <SidebarResizeHandle label="Resize Command Center Copilot sidebar" {...copilotSidebar} />
 
       {/* RIGHT COPILOT SIDEBAR: Command Center */}
       <aside className="copilot-panel" aria-label="Command Center sidebar">
