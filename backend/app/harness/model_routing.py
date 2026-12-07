@@ -29,9 +29,9 @@ ROUTING_SLOTS: list[dict[str, Any]] = [
     },
     {
         "key": "dashboard_model",
-        "label": "Animated Dashboards & Infographics",
-        "description": "Automatically used when generating or updating interactive HTML dashboards and infographics.",
-        "recommended_cloud": "Claude Sonnet 4.5 or Gemini 2.5 Pro (richest custom HTML/SVG visual design)",
+        "label": "Animated Presentations, Dashboards & Infographics",
+        "description": "Automatically used when generating bespoke animated HTML presentations (PPT/decks), dashboards, playgrounds, and infographics.",
+        "recommended_cloud": "GPT-6.2 Astra (richest custom HTML/SVG/GSAP motion design) or Claude Sonnet 4.5",
         "recommended_local": "ollama/qwen3:8b",
     },
     {
@@ -53,7 +53,7 @@ ROUTING_SLOTS: list[dict[str, Any]] = [
 VALID_ROUTE_KEYS = {s["key"] for s in ROUTING_SLOTS}
 
 _DASHBOARD_RE = re.compile(
-    r"\b(dashboard|infographic|infographics|presentation|slide deck|slides|animated|motion graphic|gsap|visuali[sz]|line graph|bar chart|area chart|donut chart|table filter|html report|kpi card|dark mode)\b",
+    r"(?:/(?:presentation|dashboard|playground|visualize)\b|\b(?:dashboard|infographic|infographics|presentation|slide\s+deck|slides|ppt|pptx|deck|animated|motion\s+graphic|gsap|visuali[sz]\w*|line\s+graph|bar\s+chart|area\s+chart|donut\s+chart|table\s+filter|html\s+report|kpi\s+card|dark\s+mode)\b)",
     re.I,
 )
 _CODE_RE = re.compile(
@@ -149,6 +149,14 @@ def resolve_task_model(
         pid = ref.split("/", 1)[0]
         return pid in enabled_provider_ids
 
+    req_clean = (requested_model or "").strip()
+    if req_clean.lower() == "auto":
+        req_clean = ""
+
+    # Respect an explicit user model selection from the Composer when it differs from the default
+    if req_clean and req_clean != fallback_default and _usable(req_clean):
+        return req_clean, "user_override"
+
     candidates: list[tuple[str, str]] = []
     if has_pdf:
         candidates.append(("pdf_model", routes.get("pdf_model", "")))
@@ -163,7 +171,7 @@ def resolve_task_model(
         if _usable(candidate_ref):
             return candidate_ref, slot_key
 
-    base = (requested_model or "").strip() or fallback_default
+    base = req_clean or fallback_default
     if _usable(base):
         return base, "default"
     return fallback_default, "default"

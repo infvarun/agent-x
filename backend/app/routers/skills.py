@@ -10,17 +10,20 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Respon
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
-from ..auth import get_current_user, is_admin_user, record_audit
+from ..auth import get_current_user, is_admin_user, record_audit, user_has_approved_team
 from ..db import get_session
+from ..harness.curated_skills_pack import list_slash_commands
 from ..harness.skill_store import (
     SKILLS_ROOT,
     delete_skill_file,
     export_skill_zip,
     generate_skill_package,
     import_skill_zip,
+    optimize_skill_description,
     skill_detail_view,
     skill_summary_view,
     upsert_skill_file,
+    validate_skill_package,
 )
 from ..models import AppManager, SkillFile, SkillPackage, TeamMember, User, utcnow
 
@@ -69,6 +72,12 @@ class UpsertSkillFileRequest(BaseModel):
     content: str
 
 
+class OptimizeDescriptionRequest(BaseModel):
+    model: str | None = None
+    use_ai: bool = True
+    apply: bool = True
+
+
 def _parse_agent_list(raw: str | None) -> list[str]:
     if not raw or not raw.strip():
         return ["prime"]
@@ -108,6 +117,23 @@ def list_skills(
     return out
 
 
+@router.get("/commands")
+def list_skill_commands(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Return enabled `/` slash commands, documentation metadata, and rotating composer hints."""
+    enabled_rows = session.exec(
+        select(SkillPackage).where(SkillPackage.enabled == True)  # noqa: E712
+    ).all()
+    slug_to_id = {row.slug: row.id for row in enabled_rows if row.id is not None}
+    is_first_comer = (not user_has_approved_team(session, user)) and (not is_admin_user(user))
+    payload = list_slash_commands(set(slug_to_id.keys()), is_first_comer=is_first_comer)
+    for item in payload["commands"]:
+        item["skill_id"] = slug_to_id.get(item["skill_slug"])
+    return payload
+
+
 @router.get("/{skill_id}")
 def get_skill_detail(
     skill_id: int,
@@ -118,6 +144,50 @@ def get_skill_detail(
     if not skill:
         raise HTTPException(status_code=404, detail="Skill package not found")
     return skill_detail_view(session, skill)
+
+
+@router.get("/{skill_id}/validate")
+def validate_skill_endpoint(
+    skill_id: int,
+    _: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Validate a SkillPackage against the `skill-creator` quick_validate & progressive-disclosure spec."""
+    skill = session.get(SkillPackage, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="Skill package not found")
+    return validate_skill_package(session, skill)
+
+
+@router.post("/{skill_id}/optimize-description")
+async def optimize_skill_description_endpoint(
+    skill_id: int,
+    body: OptimizeDescriptionRequest | None = None,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Optimize a skill's trigger description and create `evals/trigger-evals.json` using `skill-creator` rules."""
+    skill = session.get(SkillPackage, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="Skill package not found")
+    _require_skill_write(session, user, skill.scope)
+    req = body or OptimizeDescriptionRequest()
+    result = await optimize_skill_description(
+        session,
+        skill,
+        model_ref=(req.model or "").strip() or None,
+        use_ai=req.use_ai,
+        apply=req.apply,
+    )
+    record_audit(
+        session,
+        user.id,
+        "skill.optimize_description",
+        skill.slug,
+        {"applied": result["applied"], "used_ai": result["used_ai"]},
+    )
+    session.commit()
+    return result
 
 
 @router.post("/generate", status_code=status.HTTP_201_CREATED)

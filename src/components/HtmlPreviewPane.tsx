@@ -1,63 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { getToken } from "../api";
 import type { BrowserFrameData, SessionFile } from "../types";
 import { Icon } from "./Icons";
 
-type PaneTab = "live" | "verified" | "source";
+type PaneTab = "live" | "source";
 
-function AuthenticatedScreenshot({ file }: { file: SessionFile }) {
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
-  const [err, setErr] = useState("");
+const SCRATCH_HTML_RE = /(?:^|\/)(?:renderer-check|check-|test-|debug-|tmp-)|(?:-check|-test|-debug|-tmp)\.html?$/i;
 
-  useEffect(() => {
-    let active = true;
-    let created: string | null = null;
-    const token = getToken();
-    fetch(file.preview_url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.blob();
-      })
-      .then((blob) => {
-        if (!active) return;
-        created = URL.createObjectURL(blob);
-        setBlobUrl(created);
-      })
-      .catch((e) => {
-        if (active) setErr(e instanceof Error ? e.message : "Failed to load screenshot");
-      });
-    return () => {
-      active = false;
-      if (created) URL.revokeObjectURL(created);
-    };
-  }, [file.id, file.preview_url, file.updated_at]);
+function isScratchHtml(filename: string): boolean {
+  return SCRATCH_HTML_RE.test(filename || "");
+}
 
-  if (err) {
-    return <p style={{ color: "var(--coral)", fontSize: 12.5 }}>Could not load verification screenshot: {err}</p>;
-  }
-  if (!blobUrl) {
-    return (
-      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: 20, color: "var(--steel)", fontSize: 13 }}>
-        <Icon name="loader" size={15} className="spin" /> Loading verification capture…
-      </div>
-    );
-  }
-  return (
-    <img
-      src={blobUrl}
-      alt={file.filename}
-      style={{
-        width: "100%",
-        height: "auto",
-        borderRadius: "var(--r-lg)",
-        border: "1px solid var(--hairline)",
-        boxShadow: "0 10px 28px -12px rgba(5, 0, 56, 0.16)",
-        display: "block",
-      }}
-    />
-  );
+function fileTimestamp(sf: SessionFile): number {
+  const t = Date.parse(sf.updated_at || sf.created_at || "");
+  return Number.isFinite(t) ? t : 0;
 }
 
 export function HtmlPreviewPane({
@@ -83,14 +40,66 @@ export function HtmlPreviewPane({
   const [copied, setCopied] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  // Order files so the final deliverable copy is always first (and selected by default),
+  // while scratch/check HTML files stay accessible in the dropdown below it.
+  const orderedFiles = useMemo(() => {
+    const byName = new Map<string, SessionFile>();
+    for (const sf of htmlFiles) {
+      const key = sf.filename.toLowerCase();
+      const prev = byName.get(key);
+      if (!prev || fileTimestamp(sf) > fileTimestamp(prev) || (fileTimestamp(sf) === fileTimestamp(prev) && sf.id > prev.id)) {
+        byName.set(key, sf);
+      }
+    }
+    return Array.from(byName.values()).sort((a, b) => {
+      const aScratch = isScratchHtml(a.filename) ? 1 : 0;
+      const bScratch = isScratchHtml(b.filename) ? 1 : 0;
+      if (aScratch !== bScratch) return aScratch - bScratch;
+      const dt = fileTimestamp(b) - fileTimestamp(a);
+      if (dt !== 0) return dt;
+      return b.id - a.id;
+    });
+  }, [htmlFiles]);
+
+  const finalCopyId = orderedFiles[0]?.id ?? null;
   const activeFile =
-    (activeFileId ? htmlFiles.find((f) => f.id === activeFileId) : null) ??
-    htmlFiles[htmlFiles.length - 1] ??
+    (activeFileId ? orderedFiles.find((f) => f.id === activeFileId) : null) ??
+    orderedFiles[0] ??
     null;
 
   const latestFrame = browserFrames[browserFrames.length - 1] ?? null;
   const hasVerification = Boolean(latestFrame);
-  const verifiedClean = hasVerification && (latestFrame?.console_errors?.length ?? 0) === 0;
+  const consoleErrCount = latestFrame?.console_errors?.length ?? 0;
+  const failedReqCount = latestFrame?.failed_requests?.length ?? 0;
+  const visualAudit = latestFrame?.visual_audit;
+  const visionCritique = visualAudit?.vision_critique ?? null;
+  const visualIssueCount = visualAudit?.issue_count ?? 0;
+  const verifiedClean =
+    hasVerification &&
+    consoleErrCount === 0 &&
+    failedReqCount === 0 &&
+    (visualAudit ? visualAudit.passed : true);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreen(false);
+    };
+    const onMsg = (e: MessageEvent) => {
+      if (e.data && typeof e.data === "object" && (e.data as { type?: string }).type === "optimus-exit-fullscreen") {
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("message", onMsg);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("message", onMsg);
+    };
+  }, [fullscreen]);
 
   useEffect(() => {
     if (!activeFile) {
@@ -153,7 +162,7 @@ export function HtmlPreviewPane({
 
   if (!activeFile) return null;
 
-  return (
+  const paneContent = (
     <section
       className={`html-preview-pane${fullscreen ? " is-fullscreen" : ""}`}
       aria-label="Interactive HTML Preview Canvas"
@@ -163,35 +172,50 @@ export function HtmlPreviewPane({
           <span className="tile-icon" style={{ width: 28, height: 28, flexShrink: 0 }}>
             <Icon name="layout" size={14} />
           </span>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflowX: "auto" }}>
-            {htmlFiles.map((f) => {
-              const isSelected = f.id === activeFile.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  className="pill-tab"
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectFile(f.id)}
-                  style={{ height: 26, padding: "0 10px", fontSize: 11.5, whiteSpace: "nowrap" }}
-                >
-                  {f.filename}
-                </button>
-              );
-            })}
-          </div>
+          {orderedFiles.length > 1 ? (
+            <label
+              className="model-pill-select html-file-select"
+              title={`Previewing ${activeFile.filename} (${orderedFiles.length} HTML files in session)`}
+            >
+              <span className="pill-select-value">{activeFile.filename}</span>
+              <span className="html-file-count">{orderedFiles.length}</span>
+              <Icon name="chevron" size={11} className="pill-select-caret" />
+              <select
+                value={activeFile.id}
+                onChange={(e) => onSelectFile(Number(e.target.value))}
+                aria-label="Select generated HTML file"
+              >
+                {orderedFiles.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.filename}
+                    {f.id === finalCopyId ? " (Final)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <span className="html-file-single" title={activeFile.filename}>
+              {activeFile.filename}
+            </span>
+          )}
           {hasVerification ? (
             <span
               className={`pill ${verifiedClean ? "pill-success" : "pill-yellow"}`}
               style={{ fontSize: 10.5, padding: "2px 8px", flexShrink: 0 }}
               title={
                 verifiedClean
-                  ? "Verified in isolated preview with 0 console errors"
-                  : `${latestFrame?.console_errors?.length ?? 0} console error(s) detected`
+                  ? `Verified (${visualAudit?.slides_checked ?? 1} view(s) checked · 0 console & 0 visual issues${visionCritique ? ` · Vision QA ${visionCritique.score}/10` : ""})`
+                  : `${consoleErrCount} console error(s), ${visualIssueCount} visual issue(s) detected${visionCritique ? ` · Vision QA ${visionCritique.score}/10` : ""}`
               }
             >
               <Icon name={verifiedClean ? "check" : "alert"} size={11} />{" "}
-              {verifiedClean ? "Verified" : "Needs Check"}
+              {verifiedClean
+                ? visionCritique
+                  ? `Verified · ${visionCritique.score}/10`
+                  : "Verified"
+                : visionCritique
+                  ? `Needs Fix · ${visionCritique.score}/10`
+                  : "Needs Check"}
             </span>
           ) : null}
         </div>
@@ -207,17 +231,6 @@ export function HtmlPreviewPane({
             >
               Live Preview
             </button>
-            {hasVerification ? (
-              <button
-                type="button"
-                className="pill-tab"
-                aria-pressed={tab === "verified"}
-                onClick={() => setTab("verified")}
-                style={{ height: 26, padding: "0 9px", fontSize: 11 }}
-              >
-                Visual Check ({browserFrames.length})
-              </button>
-            ) : null}
             <button
               type="button"
               className="pill-tab"
@@ -248,16 +261,30 @@ export function HtmlPreviewPane({
           >
             <Icon name="download" size={12} /> Download .html
           </button>
-          <button
-            type="button"
-            className="btn-icon"
-            style={{ width: 28, height: 28 }}
-            title={fullscreen ? "Exit fullscreen" : "Fullscreen preview"}
-            aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen preview"}
-            onClick={() => setFullscreen((v) => !v)}
-          >
-            <Icon name={fullscreen ? "close" : "maximize"} size={13} />
-          </button>
+          {fullscreen ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm preview-exit-fs-btn"
+              title="Exit fullscreen (Esc)"
+              aria-label="Exit fullscreen"
+              onClick={() => setFullscreen(false)}
+            >
+              <Icon name="close" size={13} />
+              <span>Exit Fullscreen</span>
+              <kbd className="preview-kbd">Esc</kbd>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn-icon"
+              style={{ width: 28, height: 28 }}
+              title="Fullscreen preview"
+              aria-label="Fullscreen preview"
+              onClick={() => setFullscreen(true)}
+            >
+              <Icon name="maximize" size={13} />
+            </button>
+          )}
           {!fullscreen ? (
             <button
               type="button"
@@ -292,47 +319,6 @@ export function HtmlPreviewPane({
             sandbox="allow-scripts allow-forms"
             srcDoc={htmlSource}
           />
-        ) : tab === "verified" && latestFrame ? (
-          <div style={{ padding: 20, overflowY: "auto", height: "100%", display: "flex", flexDirection: "column", gap: 14 }}>
-            <div
-              className="board-card"
-              style={{
-                padding: "12px 14px",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                flexWrap: "wrap",
-              }}
-            >
-              <div>
-                <strong style={{ fontSize: 13.5, color: "var(--ink-deep)" }}>
-                  Automated Visual Verification ({browserFrames.length} capture{browserFrames.length === 1 ? "" : "s"})
-                </strong>
-                <div style={{ fontSize: 12, color: "var(--steel)", marginTop: 2 }}>
-                  Local-only isolated sandbox (external &amp; intranet network blocked) · {latestFrame.label}
-                </div>
-              </div>
-              <span className={`pill ${verifiedClean ? "pill-success" : "pill-coral"}`}>
-                {verifiedClean
-                  ? "0 console errors"
-                  : `${latestFrame.console_errors.length} console error(s)`}
-              </span>
-            </div>
-            {latestFrame.console_errors.length > 0 ? (
-              <div className="pill pill-coral" style={{ borderRadius: "var(--r-md)", padding: "8px 12px", whiteSpace: "pre-wrap" }}>
-                {latestFrame.console_errors.join("\n")}
-              </div>
-            ) : null}
-            {browserFrames.map((fr) => (
-              <div key={`${fr.step}-${fr.file.id}`} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--slate)" }}>
-                  Step {fr.step}: {fr.label}
-                </div>
-                <AuthenticatedScreenshot file={fr.file} />
-              </div>
-            ))}
-          </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
             <div
@@ -372,4 +358,9 @@ export function HtmlPreviewPane({
       </div>
     </section>
   );
+
+  if (fullscreen && typeof document !== "undefined") {
+    return createPortal(paneContent, document.body);
+  }
+  return paneContent;
 }

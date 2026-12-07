@@ -7,9 +7,19 @@
  * - "reading" : leans in slightly, eyes & head smoothly follow user's typing caret left->right
  * - "working" : turns sideways (3/4 profile) typing rapidly on a glowing miniature laptop
  * - "happy"   : brief celebratory bounce & smiling crescent blink right when processing finishes
+ *
+ * Also broadcasts a compact transient status bubble below the Mascot
+ * (e.g. "I am working on it!", "Please Approve", "Completed working!") that auto-dismisses in 8s.
  */
 
 export type MascotMood = "idle" | "reading" | "working" | "happy";
+export type MascotBubbleTone = "info" | "working" | "approval" | "success" | "error";
+
+export interface MascotBubble {
+  id: number;
+  text: string;
+  tone: MascotBubbleTone;
+}
 
 export interface MascotSignal {
   mood: MascotMood;
@@ -21,6 +31,8 @@ export interface MascotSignal {
   keyPulse: number;
   /** Optional active source id for concurrent working scopes */
   workingCount: number;
+  /** Tiny transient speech bubble shown below Mascot (auto-hides in 8s) */
+  bubble: MascotBubble | null;
 }
 
 type Listener = (sig: MascotSignal) => void;
@@ -29,6 +41,9 @@ const listeners = new Set<Listener>();
 const activeWorkers = new Set<string>();
 let idleTimer: number | null = null;
 let happyTimer: number | null = null;
+let bubbleTimer: number | null = null;
+let bubbleSeq = 0;
+let suppressNextCompletionBubble = false;
 
 const state: MascotSignal = {
   mood: "idle",
@@ -36,23 +51,62 @@ const state: MascotSignal = {
   gazeY: 0,
   keyPulse: 0,
   workingCount: 0,
+  bubble: null,
 };
 
 function notify() {
-  const snap: MascotSignal = { ...state };
+  const snap: MascotSignal = { ...state, bubble: state.bubble ? { ...state.bubble } : null };
   listeners.forEach((fn) => fn(snap));
 }
 
 export function getMascotSignal(): MascotSignal {
-  return { ...state };
+  return { ...state, bubble: state.bubble ? { ...state.bubble } : null };
 }
 
 export function subscribeMascot(fn: Listener): () => void {
   listeners.add(fn);
-  fn({ ...state });
+  fn(getMascotSignal());
   return () => {
     listeners.delete(fn);
   };
+}
+
+/**
+ * Show a tiny status speech bubble beneath the Mascot (auto-disappears after `durationMs`, default 8s).
+ */
+export function emitMascotStatus(
+  text: string,
+  tone: MascotBubbleTone = "info",
+  durationMs = 8000,
+  options?: { suppressNextComplete?: boolean },
+) {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  if (options?.suppressNextComplete) {
+    suppressNextCompletionBubble = true;
+  }
+  bubbleSeq += 1;
+  state.bubble = { id: bubbleSeq, text: trimmed, tone };
+  notify();
+  if (bubbleTimer !== null) window.clearTimeout(bubbleTimer);
+  bubbleTimer = window.setTimeout(() => {
+    bubbleTimer = null;
+    if (state.bubble && state.bubble.id === bubbleSeq) {
+      state.bubble = null;
+      notify();
+    }
+  }, durationMs);
+}
+
+export function dismissMascotStatus() {
+  if (bubbleTimer !== null) {
+    window.clearTimeout(bubbleTimer);
+    bubbleTimer = null;
+  }
+  if (state.bubble) {
+    state.bubble = null;
+    notify();
+  }
 }
 
 /**
@@ -137,13 +191,23 @@ export function setMascotWorking(sourceId: string, working: boolean) {
     state.mood = "working";
     state.gazeX = 0;
     state.gazeY = 0;
+    if (!wasWorking) {
+      suppressNextCompletionBubble = false;
+      emitMascotStatus("I am working on it!", "working", 8000);
+      return;
+    }
     notify();
   } else if (wasWorking) {
     // Brief happy completion bounce & smile flash before relaxing to idle
     state.mood = "happy";
     state.gazeX = 0;
     state.gazeY = 0;
-    notify();
+    if (suppressNextCompletionBubble) {
+      suppressNextCompletionBubble = false;
+      notify();
+    } else {
+      emitMascotStatus("Completed working!", "success", 8000);
+    }
     if (happyTimer !== null) window.clearTimeout(happyTimer);
     happyTimer = window.setTimeout(() => {
       happyTimer = null;

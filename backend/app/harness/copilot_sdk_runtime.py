@@ -40,6 +40,7 @@ from copilot import (
     SessionEvent,
     SessionEventType,
     Tool,
+    ToolBinaryResult,
     ToolInvocation,
     ToolResult,
 )
@@ -249,19 +250,29 @@ def _looks_like_premature_giveup(draft_text: str, tool_trace: list[dict[str, Any
     return False
 
 
-def _ollama_reasoning_effort(byok_cfg: dict[str, Any]) -> str | None:
-    """Only pass reasoning_effort='low' to Ollama models known to support thinking.
+def _ollama_reasoning_effort(byok_cfg: dict[str, Any], requested: str | None = None) -> str | None:
+    """Resolve effective `reasoning_effort` for Copilot SDK BYOK sessions.
 
-    Passing reasoning_effort to non-thinking models (e.g. qwen2.5-coder, gemma3, llama3)
-    causes Ollama to reject the request with HTTP 400 '"<model>" does not support thinking'.
-    Conversely, omitting reasoning_effort on models like muse-glimmer defaults them to
-    Ollama's 'high' thinking mode which burns minutes of chain-of-thought.
+    - Supports explicit user choice (`low` / `medium` / `high`) when compatible with the provider.
+    - For Ollama models, only passes `reasoning_effort` to models known to support thinking
+      (passing it to non-thinking Ollama models causes HTTP 400).
+    - For OpenAI `chat_completions` wire API, omits `reasoning_effort` when tools are active
+      to prevent HTTP 400 on reasoning models that require `/v1/responses`.
     """
-    if byok_cfg.get("provider_type") != "ollama":
+    req = (requested or "").strip().lower()
+    explicit = req if req in ("low", "medium", "high") else None
+    ptype = str(byok_cfg.get("provider_type") or "").strip().lower()
+    if ptype == "ollama":
+        mid = str(byok_cfg.get("model_id") or "").strip().lower()
+        if mid.startswith(("qwen3", "muse-glimmer", "deepseek-r1", "qwq", "gpt-oss", "magistral")):
+            return explicit or "low"
         return None
-    mid = str(byok_cfg.get("model_id") or "").strip().lower()
-    if mid.startswith(("qwen3", "muse-glimmer", "deepseek-r1", "qwq", "gpt-oss", "magistral")):
-        return "low"
+    if explicit:
+        prov_cfg = byok_cfg.get("provider_config") or {}
+        wire_api = str(prov_cfg.get("wire_api") or "").strip().lower()
+        if ptype == "openai" and wire_api == "chat_completions":
+            return None
+        return explicit
     return None
 
 
@@ -425,6 +436,8 @@ async def _run_sdk_specialist_delegation(
     icon_for_tool: Callable[[str, str], str],
     owner_agent_for_tool: Callable[[str, str], str],
     skill_dirs: list[str],
+    on_approval_pause: Callable[[], None] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Execute a specialist agent subtask in a dedicated child `CopilotSession` with BYOK."""
     registry = get_provider_registry()
@@ -468,6 +481,8 @@ async def _run_sdk_specialist_delegation(
         icon_for_tool=icon_for_tool,
         owner_agent_for_tool=owner_agent_for_tool,
         delegation_runner=None,
+        on_approval_pause=on_approval_pause,
+        is_subagent=True,
     )
 
     sandbox_dir = str(conversation_dir(conversation.id))
@@ -502,7 +517,7 @@ async def _run_sdk_specialist_delegation(
         enable_skills=bool(skill_dirs),
         skill_directories=skill_dirs or None,
         system_message={"mode": "replace", "content": sub_prompt},
-        reasoning_effort=_ollama_reasoning_effort(sub_byok),
+        reasoning_effort=_ollama_reasoning_effort(sub_byok, reasoning_effort),
         streaming=False,
         on_permission_request=sub_permission,
     )
@@ -611,6 +626,10 @@ def _wrap_optimus_tools(
     icon_for_tool: Callable[[str, str], str],
     owner_agent_for_tool: Callable[[str, str], str],
     delegation_runner: Callable[[str, str], Any] | None,
+    on_approval_pause: Callable[[], None] | None = None,
+    is_subagent: bool = False,
+    supports_vision: bool = False,
+    latest_visual_qa: dict[str, Any] | None = None,
 ) -> tuple[list[Tool], list[str]]:
     """Wrap Optimus tool definitions into native `copilot.Tool` instances."""
     sdk_tools: list[Tool] = []
@@ -640,7 +659,8 @@ def _wrap_optimus_tools(
         owner_agent = owner_agent_for_tool(tool_name, active_agent.name)
 
         is_write = tool_kind == "write"
-        needs_human_approval = is_write and mode == "Agent" and tool_name not in session_perms
+        is_session_allowed = tool_name in session_perms or "*" in session_perms
+        needs_human_approval = is_write and mode == "Agent" and not is_session_allowed
 
         def _make_handler(
             _tname: str = tool_name,
@@ -663,6 +683,19 @@ def _wrap_optimus_tools(
                     }
                     return ToolResult(text_result_for_llm=json.dumps(hint), result_type="success")
 
+                # If an approval-gated write tool has already paused this turn, never execute
+                # additional read/delegation tools before the user approves or denies.
+                if pending_created and not _is_write:
+                    if not is_subagent and on_approval_pause is not None:
+                        on_approval_pause()
+                    return ToolResult(
+                        text_result_for_llm=json.dumps({
+                            "status": "paused_for_human_approval",
+                            "message": "Turn is paused waiting for user approval of pending action(s). Do not run more tools or finalize yet.",
+                        }),
+                        result_type="success",
+                    )
+
                 # Specialist delegation via child Copilot SDK session
                 if _tname == "delegate_to_agent" and delegation_runner is not None:
                     target_slug = str(args.get("agent_slug") or "").strip().lower()
@@ -684,6 +717,7 @@ def _wrap_optimus_tools(
                             status="done",
                         )
                     )
+                    pending_before = len(pending_created)
                     sub_res = await delegation_runner(target_slug, sub_task)
                     async with db_lock:
                         session.add(Message(
@@ -694,6 +728,8 @@ def _wrap_optimus_tools(
                             content=json.dumps(sub_res, default=str),
                         ))
                         session.commit()
+                    if len(pending_created) > pending_before and on_approval_pause is not None:
+                        on_approval_pause()
                     return ToolResult(text_result_for_llm=json.dumps(sub_res, default=str), result_type="success")
 
                 # Hard destructive command blocker (defense-in-depth alongside on_permission_request)
@@ -746,8 +782,8 @@ def _wrap_optimus_tools(
                             result_type="denied",
                         )
 
-                    # Already granted "Allow for Session"
-                    if _tname in session_perms:
+                    # Already granted "Allow for Session" (specific tool or session-wide wildcard "*")
+                    if _tname in session_perms or "*" in session_perms:
                         push_sse(
                             emit_activity(
                                 "session_allowed",
@@ -952,9 +988,61 @@ def _wrap_optimus_tools(
                                 },
                             )
                         )
+
+                # Track DOM + Vision QA results for local HTML artifacts & attach rendered PNG directly
+                # to ToolResult.binary_results_for_llm so vision-capable models inspect their own output!
+                binary_results: list[ToolBinaryResult] | None = None
+                if _tname in ("browser_open", "browser_click", "browser_screenshot") and tstatus == "ok":
+                    va = result.get("visual_audit")
+                    if isinstance(va, dict):
+                        vc = va.get("vision_critique")
+                        v_ok = bool(result.get("verified_ok", va.get("passed", True)))
+                        if latest_visual_qa is not None:
+                            latest_visual_qa["verified_ok"] = v_ok
+                            latest_visual_qa["file"] = str(result.get("local_file") or result.get("title") or "")
+                            latest_visual_qa["issues"] = list(va.get("issues") or [])
+                            latest_visual_qa["console_errors"] = list(result.get("console_errors") or [])
+                            latest_visual_qa["vision_critique"] = vc
+                        if isinstance(vc, dict):
+                            sc = vc.get("score")
+                            vc_pass = bool(vc.get("passed"))
+                            push_sse(
+                                emit_activity(
+                                    "vision_qa",
+                                    "check" if vc_pass else "alert",
+                                    "Vision QA Critic",
+                                    f"Vision QA {'passed' if vc_pass else 'flagged defects'} ({sc}/10)",
+                                    detail=str(vc.get("summary") or "")[:140],
+                                    status="done" if vc_pass else "error",
+                                )
+                            )
+                    if supports_vision and isinstance(artifact, dict) and artifact.get("kind") == "browser_frame":
+                        sf_meta = (artifact.get("data") or {}).get("file") or {}
+                        sf_id = sf_meta.get("id")
+                        if sf_id:
+                            try:
+                                async with db_lock:
+                                    _, png_path = get_session_file_path(session, conversation.id, int(sf_id))
+                                if png_path.exists() and png_path.stat().st_size <= 6 * 1024 * 1024:
+                                    b64_png = base64.b64encode(png_path.read_bytes()).decode("ascii")
+                                    binary_results = [
+                                        ToolBinaryResult(
+                                            data=b64_png,
+                                            mime_type="image/png",
+                                            type="image",
+                                            description=(
+                                                f"Rendered Playwright screenshot ({result.get('local_file') or result.get('title') or sf_meta.get('filename')}). "
+                                                "Inspect closely for broken diagrams, overlaps, clipping, or contrast issues before finalizing."
+                                            ),
+                                        )
+                                    ]
+                            except Exception:
+                                binary_results = None
+
                 return ToolResult(
                     text_result_for_llm=json.dumps(result, default=str),
                     result_type="failure" if tstatus == "error" else "success",
+                    binary_results_for_llm=binary_results,
                 )
 
             return _handler
@@ -999,6 +1087,7 @@ async def stream_copilot_sdk_turn(
     owner_agent_for_tool: Callable[[str, str], str],
     derive_skill_and_diagram: Callable[[ToolContext, list[dict[str, Any]], str, str], tuple[str, list[str]]],
     continuation_note: str = "",
+    reasoning_effort: str | None = None,
 ) -> AsyncIterator[str]:
     """Execute one streaming agent turn through official `github-copilot-sdk` with BYOK."""
     registry = get_provider_registry()
@@ -1036,6 +1125,13 @@ async def stream_copilot_sdk_turn(
     def push_sse(chunk: str) -> None:
         queue.put_nowait(("sse", chunk))
 
+    approval_pause_sent = {"done": False}
+
+    def trigger_approval_pause() -> None:
+        if not approval_pause_sent["done"]:
+            approval_pause_sent["done"] = True
+            queue.put_nowait(("pause_for_approval", None))
+
     async def _delegate(target_slug: str, sub_task: str) -> dict[str, Any]:
         async with db_lock:
             target = get_agent_by_slug(session, target_slug)
@@ -1061,7 +1157,17 @@ async def stream_copilot_sdk_turn(
             icon_for_tool=icon_for_tool,
             owner_agent_for_tool=owner_agent_for_tool,
             skill_dirs=skill_dirs,
+            on_approval_pause=trigger_approval_pause,
+            reasoning_effort=reasoning_effort,
         )
+
+    latest_visual_qa: dict[str, Any] = {
+        "verified_ok": True,
+        "file": "",
+        "issues": [],
+        "console_errors": [],
+        "vision_critique": None,
+    }
 
     sdk_tools, sdk_tool_names = _wrap_optimus_tools(
         schemas=schemas,
@@ -1082,6 +1188,9 @@ async def stream_copilot_sdk_turn(
         icon_for_tool=icon_for_tool,
         owner_agent_for_tool=owner_agent_for_tool,
         delegation_runner=_delegate if agent.slug == "prime" else None,
+        on_approval_pause=trigger_approval_pause,
+        supports_vision=bool(byok.get("supports_vision")),
+        latest_visual_qa=latest_visual_qa,
     )
 
     avail_tools: list[str] = []
@@ -1125,14 +1234,24 @@ async def stream_copilot_sdk_turn(
         etype = ev.type
         data = ev.data
         if etype == SessionEventType.ASSISTANT_MESSAGE_DELTA:
+            if pending_created:
+                trigger_approval_pause()
+                return
             delta = getattr(data, "delta_content", "") or ""
             if delta:
                 streamed_chunks.append(delta)
                 push_sse(_sse("token", {"text": delta}))
         elif etype == SessionEventType.ASSISTANT_MESSAGE:
+            if pending_created:
+                trigger_approval_pause()
+                return
             content = getattr(data, "content", "") or ""
             if content:
                 final_msg_fallback["text"] = content
+        elif etype == SessionEventType.ASSISTANT_TURN_START:
+            if pending_created:
+                trigger_approval_pause()
+                return
         elif etype == SessionEventType.ASSISTANT_INTENT:
             intent = str(getattr(data, "intent", "") or "").strip()
             if intent:
@@ -1185,6 +1304,8 @@ async def stream_copilot_sdk_turn(
                     status="done",
                 )
             )
+            if pending_created:
+                trigger_approval_pause()
         elif etype == SessionEventType.SUBAGENT_FAILED:
             disp = str(getattr(data, "agent_display_name", "") or getattr(data, "agent_name", "Specialist"))
             err = str(getattr(data, "error", "") or "")
@@ -1203,6 +1324,10 @@ async def stream_copilot_sdk_turn(
             if msg:
                 push_sse(emit_activity("tool", "sparkle", agent.name, msg[:120], status="done"))
         elif etype == SessionEventType.SESSION_ERROR:
+            if pending_created:
+                # Intentional abort while pausing for human approval should not surface as an error
+                queue.put_nowait(("idle", None))
+                return
             sdk_error_msg["text"] = str(getattr(data, "message", "") or "Prime session error")
             queue.put_nowait(("error", sdk_error_msg["text"]))
         elif etype == SessionEventType.SESSION_IDLE:
@@ -1232,7 +1357,7 @@ async def stream_copilot_sdk_turn(
             skill_directories=(skill_dirs or None) if not is_local_ollama else None,
             model_capabilities=model_caps,
             system_message={"mode": "replace", "content": full_system_prompt},
-            reasoning_effort=_ollama_reasoning_effort(byok),
+            reasoning_effort=_ollama_reasoning_effort(byok, reasoning_effort),
             streaming=True,
             include_sub_agent_streaming_events=True,
             on_permission_request=on_permission,
@@ -1259,6 +1384,7 @@ async def stream_copilot_sdk_turn(
                 )
         active_attachments = sdk_attachments or None
         no_progress_rounds = 0
+        visual_refine_rounds = 0
         best_substantive_draft = ""
 
         for round_idx in range(1, max_rounds + 1):
@@ -1295,6 +1421,16 @@ async def stream_copilot_sdk_turn(
 
                 if kind == "sse":
                     yield payload
+                elif kind == "pause_for_approval":
+                    try:
+                        await copilot_session.abort()
+                    except Exception:
+                        pass
+                    while not queue.empty():
+                        k2, p2 = queue.get_nowait()
+                        if k2 == "sse":
+                            yield p2
+                    break
                 elif kind == "error":
                     sdk_error_msg["text"] = str(payload or "Prime session error")
                     break
@@ -1321,6 +1457,49 @@ async def stream_copilot_sdk_turn(
             no_progress_rounds = 0 if made_tool_progress else (no_progress_rounds + 1)
             if no_progress_rounds >= 2:
                 break
+
+            # Autonomous Continuation #0: Mandatory Visual & Vision Self-Critique Refinement Gate!
+            # Never deliver a generated HTML visualization/deck/dashboard while DOM or Vision QA failed.
+            if latest_visual_qa.get("verified_ok") is False and visual_refine_rounds < 2:
+                visual_refine_rounds += 1
+                qa_issues = latest_visual_qa.get("issues") or []
+                qa_console = latest_visual_qa.get("console_errors") or []
+                vc = latest_visual_qa.get("vision_critique") or {}
+                issue_lines: list[str] = []
+                for idx_i, iss in enumerate(qa_issues[:8], start=1):
+                    src = "Vision QA" if iss.get("source") == "vision" else "DOM QA"
+                    sl = f"Slide {iss['slide']} " if iss.get("slide") else ""
+                    sugg = f" -> Fix: {iss['suggestion']}" if iss.get("suggestion") else ""
+                    issue_lines.append(f"{idx_i}. [{src} · {sl}{iss.get('type', 'defect')}] {iss.get('detail', '')}{sugg}")
+                for ce in qa_console[:3]:
+                    issue_lines.append(f"- [Console Error] {ce}")
+                vc_note = (
+                    f"\nVision Critic Verdict ({vc.get('score')}/10): {vc.get('summary')}"
+                    if isinstance(vc, dict) and vc.get("summary")
+                    else ""
+                )
+                yield emit_activity(
+                    "vision_qa",
+                    "sparkle",
+                    "Vision QA Critic",
+                    f"Auto-refining visual (pass {visual_refine_rounds}/2 · {len(qa_issues) + len(qa_console)} defect(s))",
+                    detail=(vc.get("summary") if isinstance(vc, dict) else "") or (issue_lines[0][:120] if issue_lines else ""),
+                    status="done",
+                )
+                if streamed_chunks:
+                    yield _sse("replace_text", {"text": ""})
+                target_file = latest_visual_qa.get("file") or "the generated HTML file"
+                active_prompt = (
+                    f"STOP — Visual & Vision QA FAILED for `{target_file}` (refinement pass {visual_refine_rounds}/2). "
+                    "You MUST NOT finalize or deliver a broken visual to the user!\n"
+                    f"{vc_note}\n\n"
+                    "Defects detected in the rendered Playwright screenshot(s):\n"
+                    + ("\n".join(issue_lines) if issue_lines else "- Visual audit returned verified_ok=false.")
+                    + "\n\nFix EVERY defect above right now by regenerating or updating the HTML file "
+                    "(`generate_solution_visual`, `generate_html_presentation`, `update_html_dashboard`, or `write_session_file`), "
+                    "then call `browser_open` (and test Dark Mode if applicable) to confirm `verified_ok: true` with 0 console and 0 visual/vision issues."
+                )
+                continue
 
             mem = read_session_memory(conversation.id)
 
@@ -1456,7 +1635,7 @@ async def stream_copilot_sdk_turn(
 
     raw_text = "".join(streamed_chunks) or final_msg_fallback["text"]
     cleaned_text = clean_enterprise_markdown(_strip_think_tags(raw_text))
-    if best_substantive_draft and (not cleaned_text or _looks_like_meta_already_done(cleaned_text)):
+    if not pending_created and best_substantive_draft and (not cleaned_text or _looks_like_meta_already_done(cleaned_text)):
         cleaned_text = best_substantive_draft
     if not cleaned_text and not pending_created:
         if any(a.get("kind") == "html_preview" for a in artifacts):

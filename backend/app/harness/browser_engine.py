@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from sqlmodel import Session
 
 from .file_store import conv_dir, sanitize_filename, save_bytes_file
+from .vision_qa import run_vision_critique
 
 
 class BrowserError(RuntimeError):
@@ -298,6 +299,353 @@ class BrowserEngine:
         }
         return result, artifact
 
+    async def _run_visual_audit(self, page: Any, slide_num: int | None = None) -> list[dict[str, Any]]:
+        """Inspect rendered DOM & SVG layout for overflow, overlap, missing connectors, border issues, noise, contrast, and broken animations."""
+        try:
+            issues = await page.evaluate(
+                """(slideNum) => {
+                  const issues = [];
+                  const pushIssue = (type, detail, suggestion) => {
+                    issues.push({
+                      type,
+                      slide: slideNum || 1,
+                      detail: String(detail || "").slice(0, 220),
+                      suggestion: String(suggestion || "").slice(0, 200),
+                    });
+                  };
+
+                  const isVisible = (el) => {
+                    if (!el) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.05) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0.5 && r.height > 0.5;
+                  };
+
+                  // 1. Visual noise: hidden slides using visibility:hidden instead of display:none with filters/backdrop
+                  document.querySelectorAll(".slide").forEach((sl, sidx) => {
+                    const cs = getComputedStyle(sl);
+                    if (cs.visibility === "hidden" && cs.display !== "none") {
+                      if (sl.querySelector("filter, [filter]") || (cs.backdropFilter && cs.backdropFilter !== "none")) {
+                        pushIssue(
+                          "visual_noise",
+                          `Inactive slide ${sidx + 1} uses visibility:hidden while keeping display!='none', leaking SVG/backdrop filters.`,
+                          "Use display:none on inactive .slide elements and display:flex only on .slide.is-active/.is-exiting."
+                        );
+                      }
+                    }
+                  });
+
+                  // Active view root (for presentations, scope to active slide; otherwise document.body)
+                  const activeSlide = document.querySelector(".slide.is-active") ||
+                    Array.from(document.querySelectorAll(".slide")).find((s) => {
+                      const cs = getComputedStyle(s);
+                      return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity) > 0.3;
+                    });
+                  const scope = activeSlide || document.body;
+
+                  // 2. Missing or invisible SVG connectors (e.g., objectBoundingBox gradient on horizontal/vertical path)
+                  scope.querySelectorAll("svg").forEach((svg) => {
+                    if (!isVisible(svg)) return;
+                    const paths = svg.querySelectorAll("path.flow-edge-path, path[stroke^='url('], line[stroke^='url(']");
+                    paths.forEach((pEl, pi) => {
+                      const cs = getComputedStyle(pEl);
+                      if (cs.display === "none" || cs.visibility === "hidden") return;
+                      if (cs.stroke === "none" || parseFloat(cs.opacity) === 0 || parseFloat(cs.strokeOpacity) === 0) {
+                        pushIssue(
+                          "missing_connector",
+                          `SVG connector #${pi + 1} has stroke='none' or opacity 0 and is invisible.`,
+                          "Give SVG paths explicit visible stroke width and opacity."
+                        );
+                        return;
+                      }
+                      const rawStroke = pEl.getAttribute("stroke") || "";
+                      const m = rawStroke.match(/^url\\(#([^)]+)\\)/);
+                      if (m && typeof pEl.getBBox === "function") {
+                        const bb = pEl.getBBox();
+                        const grad = svg.querySelector(`[id="${CSS.escape(m[1])}"]`) || document.getElementById(m[1]);
+                        if (grad && (grad.getAttribute("gradientUnits") || "") !== "userSpaceOnUse" && (bb.width < 2 || bb.height < 2)) {
+                          pushIssue(
+                            "missing_connector",
+                            `Flat horizontal/vertical SVG connector '${m[1]}' uses default objectBoundingBox gradient, making it transparent.`,
+                            "Set gradientUnits='userSpaceOnUse' with explicit SVG coordinates on linearGradient."
+                          );
+                        }
+                      }
+                      if (typeof pEl.getTotalLength === "function") {
+                        const len = pEl.getTotalLength();
+                        if (len < 4) {
+                          pushIssue("missing_connector", `SVG connector #${pi + 1} has near-zero length (${len.toFixed(1)}).`, "Space connected nodes apart cleanly.");
+                        } else {
+                          const dashOff = parseFloat(cs.strokeDashoffset || "0");
+                          const dashArr = parseFloat((cs.strokeDasharray || "").split(/[,\\s]+/)[0] || "0");
+                          if (dashArr > 10 && Math.abs(dashOff) >= len * 0.85) {
+                            pushIssue(
+                              "animation_issue",
+                              `Animated SVG connector did not finish drawing (dashoffset=${dashOff.toFixed(0)} / len=${len.toFixed(0)}).`,
+                              "Verify GSAP draws .flow-edge-path strokeDashoffset to 0 on slide entry."
+                            );
+                          }
+                        }
+                      }
+                    });
+                  });
+
+                  // 3 & 4. SVG node checks: border distortion (unclipped accent bar) + text overflow (via BBox!)
+                  const nodeBoxes = [];
+                  scope.querySelectorAll(".flow-node, svg g").forEach((g) => {
+                    if (!isVisible(g)) return;
+                    const rects = Array.from(g.querySelectorAll(":scope > rect, :scope > g > rect"));
+                    if (!rects.length) return;
+                    let cardRect = null;
+                    let maxArea = 0;
+                    for (const r of rects) {
+                      if (typeof r.getBBox !== "function") continue;
+                      const bb = r.getBBox();
+                      const area = bb.width * bb.height;
+                      if (bb.width >= 60 && bb.height >= 28 && area > maxArea) {
+                        maxArea = area;
+                        cardRect = r;
+                      }
+                    }
+                    if (!cardRect) return;
+                    const cbb = cardRect.getBBox();
+                    const cr = cardRect.getBoundingClientRect();
+                    if (g.classList.contains("flow-node") && cr.width > 0) {
+                      nodeBoxes.push({ el: g, rect: cr, label: (g.textContent || "").trim().slice(0, 40) });
+                    }
+
+                    // 3a. Border distortion check: top/bottom accent bar >=40px wide, <=10px tall outside clipPath on rounded card
+                    const rx = parseFloat(cardRect.getAttribute("rx") || "0");
+                    if (rx >= 6) {
+                      for (const r of rects) {
+                        if (r === cardRect || typeof r.getBBox !== "function") continue;
+                        const sbb = r.getBBox();
+                        const nearTopOrBottom = Math.abs(sbb.y - cbb.y) <= 2.5 || Math.abs((sbb.y + sbb.height) - (cbb.y + cbb.height)) <= 2.5;
+                        const clipped = Boolean(r.closest("[clip-path]"));
+                        if (sbb.height > 0 && sbb.height <= 10 && sbb.width >= cbb.width * 0.6 && nearTopOrBottom && !clipped) {
+                          pushIssue(
+                            "border_distortion",
+                            `SVG card stripe bar protrudes outside rounded border corners (rx=${rx}) without clipPath.`,
+                            "Wrap card background and top stripe inside an SVG <clipPath> matching the card rx radius."
+                          );
+                        }
+                      }
+                    }
+
+                    // 3b. SVG text overflow check (getBBox measures true unclipped glyph bounds!)
+                    g.querySelectorAll("text").forEach((tEl) => {
+                      const txt = (tEl.textContent || "").trim();
+                      if (!txt || typeof tEl.getBBox !== "function") return;
+                      const tbb = tEl.getBBox();
+                      if (tbb.width <= 0 || tbb.height <= 0) return;
+                      if (tbb.x + tbb.width > cbb.x + cbb.width + 2 || tbb.x < cbb.x - 2 || tbb.y + tbb.height > cbb.y + cbb.height + 2) {
+                        pushIssue(
+                          "text_overflow",
+                          `SVG text '${txt.slice(0, 42)}' overflows node box width/height (${Math.round(tbb.width)}px in ${Math.round(cbb.width)}px card).`,
+                          "Wrap SVG text across multiple <tspan> lines inside generous card dimensions."
+                        );
+                      }
+                    });
+                  });
+
+                  // 4. Pairwise node overlap + edge label collisions + HTML card overflow/overlap
+                  for (let i = 0; i < nodeBoxes.length; i++) {
+                    for (let j = i + 1; j < nodeBoxes.length; j++) {
+                      const a = nodeBoxes[i].rect, b = nodeBoxes[j].rect;
+                      const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                      const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                      if (ox > 4 && oy > 4) {
+                        pushIssue(
+                          "overlap",
+                          `Diagram nodes overlap by ${Math.round(ox)}x${Math.round(oy)}px ('${nodeBoxes[i].label}' & '${nodeBoxes[j].label}').`,
+                          "Increase spacing or reduce node width/height in SVG layout coordinates."
+                        );
+                      }
+                    }
+                  }
+                  scope.querySelectorAll(".flow-edge-label").forEach((lbl) => {
+                    if (!isVisible(lbl)) return;
+                    const lr = lbl.getBoundingClientRect();
+                    for (const nb of nodeBoxes) {
+                      const ox = Math.min(lr.right, nb.rect.right) - Math.max(lr.left, nb.rect.left);
+                      const oy = Math.min(lr.bottom, nb.rect.bottom) - Math.max(lr.top, nb.rect.top);
+                      if (ox > 3 && oy > 3) {
+                        pushIssue(
+                          "overlap",
+                          `Connector label '${(lbl.textContent || "").trim()}' overlaps node '${nb.label}'.`,
+                          "Offset horizontal connector labels above the path or widen node spacing."
+                        );
+                      }
+                    }
+                  });
+                  scope.querySelectorAll(".kpi-card, .bullet-card, .meta-pill, .diagram-cap").forEach((card) => {
+                    if (!isVisible(card)) return;
+                    if (card.scrollWidth > card.clientWidth + 6 || card.scrollHeight > card.clientHeight + 6) {
+                      pushIssue(
+                        "text_overflow",
+                        `HTML card '${(card.innerText || "").trim().slice(0, 40)}' overflows its container (${card.scrollWidth}x${card.scrollHeight} vs ${card.clientWidth}x${card.clientHeight}).`,
+                        "Allow clean text wrapping and responsive height."
+                      );
+                    }
+                  });
+
+                  // 5. Animation / flow-packet sanity
+                  scope.querySelectorAll(".flow-packet").forEach((pkt) => {
+                    const cx = parseFloat(pkt.getAttribute("cx") || "0");
+                    const cy = parseFloat(pkt.getAttribute("cy") || "0");
+                    const op = parseFloat(getComputedStyle(pkt).opacity || "1");
+                    if (op > 0.05 && cx <= 1 && cy <= 1) {
+                      pushIssue(
+                        "animation_issue",
+                        "Animated data packet is visible at (0,0) instead of along its connector path.",
+                        "Initialize cx/cy at the path start coordinate and animate along getPointAtLength()."
+                      );
+                    }
+                  });
+                  if (activeSlide && parseFloat(getComputedStyle(activeSlide).opacity || "1") < 0.85) {
+                    pushIssue(
+                      "animation_issue",
+                      "Active slide did not complete entrance fade-in.",
+                      "Ensure GSAP timeline completes cleanly without stuck opacity."
+                    );
+                  }
+
+                  // 6. WCAG color contrast check for visible titles, eyebrows, badges, KPIs
+                  const parseRgb = (str) => {
+                    const m = String(str || "").match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                    if (!m) return null;
+                    return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), m[4] !== undefined ? parseFloat(m[4]) : 1];
+                  };
+                  const relLum = ([r, g, b]) => {
+                    const f = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+                    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+                  };
+                  const resolveBg = (el) => {
+                    // Check SVG node sibling card fill first
+                    const nodeGrp = el.closest && el.closest(".flow-node, g");
+                    if (nodeGrp && el.tagName && el.tagName.toLowerCase() === "text") {
+                      const rects = Array.from(nodeGrp.querySelectorAll("rect"));
+                      for (const r of rects) {
+                        const rbb = typeof r.getBBox === "function" ? r.getBBox() : null;
+                        if (rbb && rbb.height <= 12) continue;
+                        const f = r.getAttribute("fill") || "";
+                        if (!f || f === "none") continue;
+                        if (f.startsWith("url(#")) {
+                          const gid = f.slice(5, -1);
+                          const grad = document.getElementById(gid);
+                          const stop = grad && grad.querySelector("stop");
+                          const sc = stop && stop.getAttribute("stop-color");
+                          if (sc) {
+                            const probe = document.createElement("span");
+                            probe.style.color = sc;
+                            document.body.appendChild(probe);
+                            const pc = parseRgb(getComputedStyle(probe).color);
+                            probe.remove();
+                            if (pc) return pc;
+                          }
+                        } else {
+                          const fc = parseRgb(getComputedStyle(r).fill);
+                          if (fc && fc[3] > 0.5) return fc;
+                        }
+                      }
+                    }
+                    let cur = el.parentElement;
+                    while (cur) {
+                      const bc = parseRgb(getComputedStyle(cur).backgroundColor);
+                      if (bc && bc[3] >= 0.75) return bc;
+                      cur = cur.parentElement;
+                    }
+                    return parseRgb(getComputedStyle(document.body).backgroundColor) || [255, 255, 255, 1];
+                  };
+
+                  scope.querySelectorAll(".s-title, .s-eyebrow, .kpi-lbl, .kpi-num, .flow-node text").forEach((el) => {
+                    if (!isVisible(el)) return;
+                    const isSvg = el.tagName.toLowerCase() === "text";
+                    const cs = getComputedStyle(el);
+                    const fg = parseRgb(isSvg ? cs.fill : cs.color);
+                    const bg = resolveBg(el);
+                    if (!fg || !bg || fg[3] < 0.4) return;
+                    const l1 = relLum(fg), l2 = relLum(bg);
+                    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                    if (ratio < 3.0) {
+                      pushIssue(
+                        "low_contrast",
+                        `Low contrast (${ratio.toFixed(1)}:1) on '${(el.textContent || "").trim().slice(0, 32)}'.`,
+                        "Use theme-aware high-contrast CSS variables in both Light and Dark mode."
+                      );
+                    }
+                  });
+
+                  // 7. Mermaid / diagram syntax error detection (catches Mermaid 11 bomb SVGs & render errors)
+                  if (window.__OPTIMUS_MERMAID_ERROR__ || document.querySelector("[data-mermaid-error='true']")) {
+                    pushIssue(
+                      "diagram_error",
+                      `Mermaid diagram failed to render: ${String(window.__OPTIMUS_MERMAID_ERROR__ || "Syntax error").slice(0, 160)}`,
+                      "Fix Mermaid syntax (avoid semicolons ';' in sequenceDiagram messages and quote labels with punctuation) and re-run generate_solution_visual."
+                    );
+                  }
+                  const mmdErrSvgs = document.querySelectorAll('svg[aria-roledescription="error"], svg .error-icon, svg .error-text');
+                  if (mmdErrSvgs.length > 0 || /Syntax error in text/i.test(document.body.innerText || "")) {
+                    pushIssue(
+                      "diagram_error",
+                      "Page contains a Mermaid 'Syntax error in text' error graphic.",
+                      "Fix the Mermaid diagram syntax and re-verify in both Light and Dark mode."
+                    );
+                  }
+
+                  // 8. Mermaid SVG node collapse / clipping / overlap detection
+                  const mmdSvg = document.querySelector("#mermaidHost svg, .mermaid svg");
+                  if (mmdSvg && isVisible(mmdSvg)) {
+                    const svgRect = mmdSvg.getBoundingClientRect();
+                    if (svgRect.width < 40 || svgRect.height < 40) {
+                      pushIssue(
+                        "diagram_error",
+                        `Mermaid SVG rendered collapsed (${Math.round(svgRect.width)}x${Math.round(svgRect.height)}px).`,
+                        "Verify Mermaid diagram syntax and container sizing."
+                      );
+                    }
+                    const mmdNodeRects = [];
+                    mmdSvg.querySelectorAll("g.node").forEach((nd) => {
+                      if (!isVisible(nd)) return;
+                      const nr = nd.getBoundingClientRect();
+                      if (nr.width < 8 || nr.height < 8) return;
+                      mmdNodeRects.push({ rect: nr, label: (nd.textContent || "").trim().slice(0, 32) });
+                      if (nr.left < svgRect.left - 12 || nr.top < svgRect.top - 12 || nr.right > svgRect.right + 12) {
+                        pushIssue(
+                          "overlap",
+                          `Mermaid node '${(nd.textContent || "").trim().slice(0, 32)}' is clipped outside its SVG bounds (possible GSAP transform overwrite).`,
+                          "Never clear or overwrite Mermaid SVG transform attributes with GSAP; animate opacity only."
+                        );
+                      }
+                    });
+                    for (let i = 0; i < mmdNodeRects.length; i++) {
+                      for (let j = i + 1; j < mmdNodeRects.length; j++) {
+                        const a = mmdNodeRects[i].rect, b = mmdNodeRects[j].rect;
+                        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                        if (ox > 8 && oy > 8) {
+                          const minArea = Math.min(a.width * a.height, b.width * b.height);
+                          if ((ox * oy) / Math.max(1, minArea) > 0.25) {
+                            pushIssue(
+                              "overlap",
+                              `Mermaid nodes collapsed/overlapping: '${mmdNodeRects[i].label}' & '${mmdNodeRects[j].label}'.`,
+                              "Ensure GSAP does not strip Mermaid's SVG transform='translate(x,y)' positioning."
+                            );
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  return issues;
+                }""",
+                slide_num,
+            )
+            return list(issues or [])
+        except Exception:
+            return []
+
     async def open_url(
         self,
         session: Session,
@@ -324,11 +672,86 @@ class BrowserEngine:
 
         tab.console_errors.clear()
         tab.failed_requests.clear()
+        visual_audit: dict[str, Any] | None = None
         try:
             await tab.page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
             if local_path is not None:
-                # Let CSS/JS chart animations settle briefly
-                await tab.page.wait_for_timeout(450)
+                # Allow entrance GSAP timelines & SVG path drawing to settle cleanly
+                await tab.page.wait_for_timeout(1200)
+                slide_count = int(
+                    await tab.page.evaluate(
+                        "() => document.querySelectorAll('#slidesHost .slide, #stage .slide, .deck-stage .slide').length || document.querySelectorAll('section.slide').length"
+                    )
+                    or 0
+                )
+                has_go = bool(await tab.page.evaluate("() => typeof window.go === 'function'"))
+                has_next_btn = bool(
+                    await tab.page.evaluate("() => Boolean(document.getElementById('nextBtn') || document.getElementById('next'))")
+                )
+                all_issues: list[dict[str, Any]] = []
+                vision_shots: list[tuple[str, bytes]] = []
+                slides_checked = 1
+                if slide_count > 1 and (has_go or has_next_btn):
+                    slides_checked = min(slide_count, 12)
+                    all_issues.extend(await self._run_visual_audit(tab.page, slide_num=1))
+                    try:
+                        vision_shots.append(("Slide 1", await tab.page.screenshot(full_page=False)))
+                    except Exception:
+                        pass
+                    for si in range(1, slides_checked):
+                        if has_go:
+                            await tab.page.evaluate(f"() => window.go({si}, 1)")
+                        else:
+                            await tab.page.evaluate("() => (document.getElementById('nextBtn') || document.getElementById('next'))?.click()")
+                        await tab.page.wait_for_timeout(1050)
+                        all_issues.extend(await self._run_visual_audit(tab.page, slide_num=si + 1))
+                        if len(vision_shots) < 5:
+                            try:
+                                vision_shots.append((f"Slide {si + 1}", await tab.page.screenshot(full_page=False)))
+                            except Exception:
+                                pass
+                    if has_go:
+                        await tab.page.evaluate("() => window.go(0, -1)")
+                        await tab.page.wait_for_timeout(950)
+                    else:
+                        await tab.page.evaluate("() => { const p = document.querySelector('.pips button, .deck-dot'); if (p) p.click(); }")
+                        await tab.page.wait_for_timeout(950)
+                else:
+                    all_issues.extend(await self._run_visual_audit(tab.page, slide_num=None))
+                    try:
+                        vision_shots.append((local_path.name, await tab.page.screenshot(full_page=True)))
+                    except Exception:
+                        try:
+                            vision_shots.append((local_path.name, await tab.page.screenshot(full_page=False)))
+                        except Exception:
+                            pass
+
+                vision_critique = await run_vision_critique(
+                    session,
+                    screenshots=vision_shots,
+                    context_label=local_path.name,
+                )
+                if vision_critique:
+                    for v_iss in vision_critique.get("issues") or []:
+                        all_issues.append(v_iss)
+
+                visual_audit = {
+                    "passed": len(all_issues) == 0 and (vision_critique["passed"] if vision_critique else True),
+                    "issue_count": len(all_issues),
+                    "slides_checked": slides_checked,
+                    "issues": all_issues[:18],
+                    "vision_critique": (
+                        {
+                            "model": vision_critique["model"],
+                            "passed": vision_critique["passed"],
+                            "score": vision_critique["score"],
+                            "summary": vision_critique["summary"],
+                            "views_checked": vision_critique["views_checked"],
+                        }
+                        if vision_critique
+                        else None
+                    ),
+                }
             else:
                 try:
                     await tab.page.wait_for_load_state("networkidle", timeout=4000)
@@ -336,10 +759,18 @@ class BrowserEngine:
                     pass
         except Exception as exc:
             raise BrowserError(f"Failed to load {target_url}: {exc}") from exc
+
         result, artifact = await self._snapshot(session, conversation_id, tab, label=label)
+        if visual_audit is not None:
+            result["visual_audit"] = visual_audit
+            artifact["data"]["visual_audit"] = visual_audit
         if local_path is not None:
             result["local_file"] = local_path.name
-            result["verified_ok"] = len(result["console_errors"]) == 0
+            result["verified_ok"] = (
+                len(result["console_errors"]) == 0
+                and len(result["failed_requests"]) == 0
+                and (visual_audit["passed"] if visual_audit is not None else True)
+            )
         return result, artifact
 
     async def click(self, session: Session, conversation_id: int, target: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -364,8 +795,48 @@ class BrowserEngine:
                 last_err = exc
         if not clicked:
             raise BrowserError(f"Could not click '{target}': {last_err}")
-        await page.wait_for_timeout(450)
-        return await self._snapshot(session, conversation_id, tab, label=f"Clicked '{target}'")
+        await page.wait_for_timeout(650)
+        result, artifact = await self._snapshot(session, conversation_id, tab, label=f"Clicked '{target}'")
+        if tab.page.url.startswith("file://"):
+            issues = await self._run_visual_audit(page, slide_num=1)
+            vision_critique = None
+            try:
+                shot_bytes = await page.screenshot(full_page=False)
+                vision_critique = await run_vision_critique(
+                    session,
+                    screenshots=[(f"After clicking '{target}'", shot_bytes)],
+                    context_label=f"{Path(urlparse(tab.page.url).path).name} ({target})",
+                )
+            except Exception:
+                vision_critique = None
+            if vision_critique:
+                for v_iss in vision_critique.get("issues") or []:
+                    issues.append(v_iss)
+            visual_audit = {
+                "passed": len(issues) == 0 and (vision_critique["passed"] if vision_critique else True),
+                "issue_count": len(issues),
+                "slides_checked": 1,
+                "issues": issues[:18],
+                "vision_critique": (
+                    {
+                        "model": vision_critique["model"],
+                        "passed": vision_critique["passed"],
+                        "score": vision_critique["score"],
+                        "summary": vision_critique["summary"],
+                        "views_checked": vision_critique["views_checked"],
+                    }
+                    if vision_critique
+                    else None
+                ),
+            }
+            result["visual_audit"] = visual_audit
+            artifact["data"]["visual_audit"] = visual_audit
+            result["verified_ok"] = (
+                len(result["console_errors"]) == 0
+                and len(result["failed_requests"]) == 0
+                and visual_audit["passed"]
+            )
+        return result, artifact
 
     async def type_text(
         self,

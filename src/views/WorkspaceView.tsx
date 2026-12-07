@@ -1,4 +1,4 @@
-import { lazy, Suspense, useDeferredValue, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { apiGet, apiRequest, apiUploadForm, formatRelativeTime, streamSSE } from "../api";
 import type {
@@ -16,6 +16,7 @@ import type {
   Incident,
   ModelOption,
   PendingAction,
+  ReasoningEffort,
   SessionFile,
   Team,
   TeamApp,
@@ -35,7 +36,7 @@ import {
   type ResultTab,
 } from "../components/ResultView";
 import { TelemetryChart } from "../components/TelemetryChart";
-import { setMascotWorking } from "../lib/mascotBus";
+import { emitMascotStatus, setMascotWorking } from "../lib/mascotBus";
 
 const MarkdownBody = lazy(() => import("../components/MarkdownBody"));
 
@@ -73,6 +74,8 @@ export function WorkspaceView({
   model,
   models,
   onModel,
+  effort,
+  onEffort,
   mode,
   onMode,
   mascot,
@@ -89,6 +92,8 @@ export function WorkspaceView({
   model: string;
   models: ModelOption[];
   onModel: (ref: string) => void;
+  effort: ReasoningEffort;
+  onEffort: (next: ReasoningEffort) => void;
   mode: CopilotMode;
   onMode: (mode: CopilotMode) => void;
   mascot?: ReactNode;
@@ -333,10 +338,27 @@ export function WorkspaceView({
       }
     } else if (event === "approval_required" && data.action) {
       setLiveActions((prev) => [...prev, data.action as PendingAction]);
+      emitMascotStatus("Please Approve", "approval", 8000, { suppressNextComplete: true });
     } else if (event === "action_resolved") {
       const actionId = Number(data.action_id);
       const status = data.status as PendingAction["status"];
-      setLiveActions((prev) => prev.map((a) => (a.id === actionId ? { ...a, status } : a)));
+      setLiveActions((prev) => {
+        const exists = prev.some((a) => a.id === actionId);
+        if (exists) return prev.map((a) => (a.id === actionId ? { ...a, status } : a));
+        return [
+          ...prev,
+          {
+            id: actionId,
+            conversation_id: activeConvId ?? 0,
+            message_id: 0,
+            tool: "",
+            arguments: {},
+            summary: "",
+            status,
+            created_at: "",
+          },
+        ];
+      });
       if (data.artifact) setLiveArtifacts((prev) => [...prev, data.artifact as Artifact]);
       if (Array.isArray(data.session_permissions)) {
         setLiveSessionPerms(data.session_permissions as string[]);
@@ -364,6 +386,7 @@ export function WorkspaceView({
       }
     } else if (event === "error") {
       setStreamError(String(data.message ?? "Agent error"));
+      emitMascotStatus("Hit a snag — check details", "error", 8000, { suppressNextComplete: true });
     }
   }
 
@@ -433,6 +456,7 @@ export function WorkspaceView({
           prompt: effectiveText,
           mode: effectiveMode,
           model,
+          reasoning_effort: effort === "auto" ? null : effort,
           agent_slug: effectiveAgent,
           incident_number: selectedIncident?.number ?? null,
           environment,
@@ -462,9 +486,19 @@ export function WorkspaceView({
     }
   }
 
-  async function decideAction(actionId: number, decision: ApprovalDecision, comment: string) {
+  async function decideAction(
+    actionId: number,
+    decision: ApprovalDecision,
+    comment: string,
+    options?: { approveAllPending?: boolean; rejectAllPending?: boolean },
+  ) {
     if (streaming) return;
     const approved = decision !== "reject";
+    emitMascotStatus(
+      approved ? "Approved — working on it!" : "Action denied",
+      approved ? "working" : "info",
+      8000,
+    );
     setStreaming(true);
     setStreamError(null);
     setStreamText("");
@@ -478,7 +512,17 @@ export function WorkspaceView({
     try {
       await streamSSE(
         `/api/actions/${actionId}/decide`,
-        { approved, decision, comment, model, mode, agent_slug: agentSlug },
+        {
+          approved,
+          decision,
+          comment,
+          model,
+          reasoning_effort: effort === "auto" ? null : effort,
+          mode,
+          agent_slug: agentSlug,
+          approve_all_pending: Boolean(options?.approveAllPending),
+          reject_all_pending: Boolean(options?.rejectAllPending),
+        },
         handleSSEEvent,
         controller.signal,
       );
@@ -494,6 +538,7 @@ export function WorkspaceView({
       setLiveTools([]);
       setLiveActivities([]);
       setLiveArtifacts([]);
+      setLiveActions([]);
       abortRef.current = null;
     }
   }
@@ -531,6 +576,27 @@ export function WorkspaceView({
 
   const sessionPermissions =
     liveSessionPerms.length > 0 ? liveSessionPerms : (detail?.conversation.session_permissions ?? []);
+  const pendingApprovalActions = useMemo(() => {
+    const byId = new Map<number, PendingAction>();
+    for (const a of detail?.actions ?? []) byId.set(a.id, a);
+    for (const a of liveActions) {
+      const existing = byId.get(a.id);
+      byId.set(a.id, existing ? { ...existing, ...a } : a);
+    }
+    return Array.from(byId.values()).filter((a) => a.status === "pending");
+  }, [detail?.actions, liveActions]);
+
+  const contextUsedTokens = useMemo(() => {
+    const msgs = detail?.messages ?? [];
+    if (msgs.length === 0 && !streamText && !livePrompt) return 0;
+    let charCount = 5600; // base workspace system prompt + app telemetry + tool schemas
+    for (const m of msgs) {
+      charCount += (m.content?.length ?? 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
+    }
+    if (livePrompt) charCount += livePrompt.length;
+    if (streamText) charCount += streamText.length;
+    return Math.ceil(charCount / 4);
+  }, [detail?.messages, livePrompt, streamText]);
 
   // Resolve latest visualization HTML file across live stream, saved messages, and session files
   const resolvedConversationVisual = (() => {
@@ -1611,8 +1677,13 @@ export function WorkspaceView({
             model={model}
             models={models}
             onModel={onModel}
+            effort={effort}
+            onEffort={onEffort}
             mode={mode}
             onMode={onMode}
+            pendingActions={pendingApprovalActions}
+            onDecideAction={decideAction}
+            contextUsedTokens={contextUsedTokens}
           />
           <div style={{ fontSize: 11, color: "var(--steel)", textAlign: "center" }}>
             Sandboxed commands &amp; writes pause for approval (Allow Once / Allow for Session) · Destructive commands blocked

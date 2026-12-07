@@ -337,7 +337,14 @@ TOOL_SPECS: list[ToolSpec] = [
     # --- Antigravity-style Browser Use (Agent mode) ---
     ToolSpec(
         name="browser_open",
-        description="Open a local session HTML filename (e.g. 'dashboard.html') or a web URL in a headless browser, capture a PNG verification screenshot, and inspect page title, visible text, interactive elements, and console/HTTP errors.",
+        description=(
+            "Open a local session HTML filename (e.g. 'dashboard.html', 'presentation.html') or a web URL in a headless browser, "
+            "capture a PNG verification screenshot, run an automated DOM & SVG Visual QA Audit across every slide/view "
+            "(checking text overflow, element/node overlap, missing/invisible SVG connectors, rounded border clipping distortion, "
+            "hidden-slide filter ghost noise, WCAG contrast, and GSAP animations), and inspect console/HTTP errors. "
+            "If `visual_audit.passed` is false or `console_errors` is non-empty, fix the underlying HTML/tool output at the source "
+            "(never inject brittle DOM-patching hacks) and re-run `browser_open` until `verified_ok` is true."
+        ),
         kind="read",
         source="Browser",
         parameters={
@@ -698,9 +705,11 @@ TOOL_SPECS: list[ToolSpec] = [
         name="generate_html_presentation",
         description=(
             "Build a polished, 100% self-contained single-file 16:9 animated interactive HTML presentation / slide deck "
-            "using Optimus's standard GSAP Motion Studio template (Pfizer Digital Light & Dark mode with instant live toggle, "
-            "keyboard arrow/Space navigation, per-slide GSAP 3 timelines, KPI count-ups, animated bar charts, and workflow pulses — zero external CDNs). "
-            "Works EITHER from structured `slides` you provide OR automatically synthesized from an uploaded `source_file` (PDF/CSV/XLSX/JSON). "
+            "using Optimus's standard GSAP Motion Studio template (Pfizer Digital Blue & Optimus cyan/teal gradients, "
+            "Light & Dark mode with instant toggle, smooth transitions, animated conceptual SVG dataflow diagrams "
+            "[`pipeline`, `hub`, `cause_effect`, `layered`, `loop`] with glowing traveling data packets, KPI count-ups, "
+            "and animated bar charts — zero external CDNs). For conceptual/design/business decks, author rich `diagram` "
+            "slides (`nodes` + `edges`) so business stakeholders can visually follow the idea and dataflow effortlessly. "
             "Call `browser_open` on the generated filename afterward to visually verify 0 console errors."
         ),
         kind="read",
@@ -723,14 +732,76 @@ TOOL_SPECS: list[ToolSpec] = [
                 "accent_color": {"type": "string", "description": "Optional hex accent color (default: '#0000c9')."},
                 "slides": {
                     "type": "array",
-                    "description": "Ordered list of slides (2-12 slides). Each slide supports eyebrow, title, subtitle, layout ('cover'|'metrics'|'chart'|'bullets'|'workflow'), metrics, bars, bullets, steps, meta, and callout.",
+                    "description": "Ordered list of slides (2-12 slides). Prefer conceptual `diagram` slides (`pipeline`, `hub`, `cause_effect`, `layered`, `loop`) alongside `metrics`/`chart` so business readers grasp the idea visually.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "eyebrow": {"type": "string"},
                             "title": {"type": "string"},
                             "subtitle": {"type": "string"},
-                            "layout": {"type": "string", "enum": ["cover", "metrics", "chart", "bullets", "workflow", "comparison", "takeaway"]},
+                            "layout": {
+                                "type": "string",
+                                "enum": [
+                                    "cover",
+                                    "dataflow",
+                                    "diagram",
+                                    "architecture",
+                                    "cause_effect",
+                                    "loop",
+                                    "metrics",
+                                    "chart",
+                                    "bullets",
+                                    "workflow",
+                                    "comparison",
+                                    "takeaway",
+                                ],
+                            },
+                            "cover_style": {
+                                "type": "string",
+                                "enum": ["auto", "kpi_pulse", "story_arc", "concept_hub"],
+                                "description": "Optional Slide 1 cover visual style when no custom Slide 1 `diagram` is provided: 'kpi_pulse' (animated radial KPI gauge + live trend sparkline from deck metrics/bars), 'story_arc' (animated narrative flow from deck stages), 'concept_hub' (topic-centered concept map), or 'auto' (picks the best match for the deck).",
+                            },
+                            "diagram": {
+                                "type": "object",
+                                "description": "Animated SVG conceptual dataflow diagram rendered with Pfizer Blue / Optimus gradients and moving data packets.",
+                                "properties": {
+                                    "type": {
+                                        "type": "string",
+                                        "enum": ["pipeline", "hub", "cause_effect", "layered", "loop"],
+                                        "description": "Diagram topology matching the concept.",
+                                    },
+                                    "caption": {"type": "string", "description": "1-line business takeaway below the animated diagram."},
+                                    "nodes": {
+                                        "type": "array",
+                                        "description": "3-6 concise conceptual nodes.",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "label": {"type": "string"},
+                                                "sub": {"type": "string"},
+                                                "badge": {"type": "string"},
+                                                "tone": {
+                                                    "type": "string",
+                                                    "enum": ["pfizer", "electric", "cyan", "teal", "iris", "emerald", "warn", "coral"],
+                                                },
+                                            },
+                                        },
+                                    },
+                                    "edges": {
+                                        "type": "array",
+                                        "description": "Directed conceptual connections with optional short labels.",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "from": {"type": "string"},
+                                                "to": {"type": "string"},
+                                                "label": {"type": "string"},
+                                            },
+                                        },
+                                    },
+                                },
+                            },
                             "metrics": {
                                 "type": "array",
                                 "items": {
@@ -1704,7 +1775,10 @@ async def execute_tool(
                 "filename": saved["filename"],
                 "file": saved,
                 "metadata": meta,
-                "next_step": f"Call browser_open(url='{saved['filename']}') to visually verify the presentation and confirm 0 console errors.",
+                "next_step": (
+                    f"Call browser_open(url='{saved['filename']}') to run the automated multi-slide Visual QA Audit "
+                    "and confirm verified_ok=True (0 console errors and 0 layout/connector/overlap/contrast defects)."
+                ),
             }, artifact
 
         if tool_name == "generate_solution_visual":

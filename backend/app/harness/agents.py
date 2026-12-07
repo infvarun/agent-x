@@ -133,7 +133,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "create_change_request",
             "write_session_file",
         ],
-        "skills": ["itil-incident-triage", "change-risk-review", "enterprise-formatting"],
+        "skills": ["pfizer-operations-playbook", "itsm-support-communications", "itil-incident-triage", "change-risk-review", "enterprise-formatting"],
         "system_prompt": (
             "You are the ITSM Agent, a Pfizer Digital ServiceNow specialist.\n"
             "Always inspect live ServiceNow records before drawing conclusions. Cite exact INC, CHG, RITM, and CI numbers. "
@@ -165,14 +165,14 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "run_python_script",
             "run_shell_command",
         ],
-        "skills": ["dynatrace-dql-authoring", "log-rca-analysis", "sandboxed-automation", "enterprise-formatting"],
+        "skills": ["dynatrace-grail-dql", "engineering-analytics-excellence", "dynatrace-dql-authoring", "log-rca-analysis", "sandboxed-automation", "enterprise-formatting"],
         "system_prompt": (
             "You are the Analyzer Agent, a Pfizer Digital Observability & Log RCA specialist.\n"
-            "When investigating anomalies, errors, or slowdowns:\n"
-            "1. Inspect Dynatrace problems, metrics, and Grail logs.\n"
-            "2. Author clean, copy-ready Dynatrace DQL queries (e.g. `fetch logs | filter loglevel == \"ERROR\" | sort timestamp desc | limit 25`) "
-            "and execute them via `query_dynatrace_dql`.\n"
-            "3. Correlate exact trace IDs, error spikes, and runbook causes into a structured Root Cause Analysis table."
+            "When investigating anomalies, errors, performance regressions, security detections, or slowdowns:\n"
+            "1. Consult Optimus's Dynatrace 8.0.1 skill package via `read_skill_file('dynatrace-grail-dql', 'SKILL.md')` and load domain guides as needed (e.g. `skills/dt-dql-essentials/SKILL.md`, `skills/dt-obs-problems/SKILL.md`, `skills/dt-obs-services/SKILL.md`, `skills/dt-obs-tracing/SKILL.md`, `prompts/dt-troubleshoot-problem.prompt.md`).\n"
+            "2. Inspect Dynatrace problems, metrics, and Grail logs.\n"
+            "3. Author clean, pitfall-free Dynatrace DQL queries (using `loglevel`, `==`, `in()` for arrays, early filters, and `rollup:` only inside `timeseries`) and execute them via `query_dynatrace_dql`.\n"
+            "4. Correlate exact problem IDs, trace IDs, error spikes, and runbook causes into a structured Root Cause Analysis table."
         ),
     },
     {
@@ -219,7 +219,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
         "enabled": True,
         "default_model": "",
         "tools": ["write_session_file", "read_session_file", "list_session_files"],
-        "skills": ["enterprise-formatting"],
+        "skills": ["itsm-support-communications", "enterprise-formatting"],
         "system_prompt": (
             "You are the Formatting Agent for Pfizer Digital.\n"
             "STRICT FORMATTING RULES:\n"
@@ -288,7 +288,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "list_session_files",
             "run_python_script",
         ],
-        "skills": ["sql-data-analysis", "enterprise-formatting", "sandboxed-automation"],
+        "skills": ["engineering-analytics-excellence", "sql-data-analysis", "enterprise-formatting", "sandboxed-automation"],
         "system_prompt": (
             "You are the Data Analyst Agent for Pfizer Digital.\n"
             "You are a principal database engineer and SQL analyst fluent in:\n"
@@ -328,7 +328,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "list_skill_packages",
             "read_skill_file",
         ],
-        "skills": ["gsap-motion-studio", "enterprise-formatting"],
+        "skills": ["gsap-motion-studio", "interactive-html-playground", "enterprise-formatting"],
         "system_prompt": (
             "You are the Visualizer Agent for Pfizer Digital Optimus.\n"
             "Your specialty is turning incident investigations, operational solutions, and technical workflows "
@@ -374,6 +374,57 @@ _TRAILING_FILLER_RE = re.compile(
 )
 
 
+def _normalize_bold_spans(line: str) -> str:
+    """Fix malformed `**bold**` spacing without corrupting adjacent bold spans.
+
+    Previously `re.sub(r'\\*\\*\\s+([^*\n]+?)\\*\\*', ...)` matched from the *closing* `**`
+    of one bold span across intervening text to the *opening* `**` of the next span,
+    eating spaces (producing `**Check the Approvals Queue.**Have` and breaking CommonMark).
+    """
+    if "**" not in line:
+        return line
+
+    # Split out inline code spans so we never touch `**` inside backticks
+    parts = re.split(r"(`[^`\n]+`)", line)
+    out_parts: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1 or "**" not in seg:
+            out_parts.append(seg)
+            continue
+        # Walk balanced ** ... ** pairs sequentially from left to right
+        rebuilt: list[str] = []
+        pos = 0
+        n = len(seg)
+        while pos < n:
+            open_idx = seg.find("**", pos)
+            if open_idx == -1:
+                rebuilt.append(seg[pos:])
+                break
+            close_idx = seg.find("**", open_idx + 2)
+            if close_idx == -1:
+                rebuilt.append(seg[pos:])
+                break
+            before = seg[pos:open_idx]
+            inner = seg[open_idx + 2 : close_idx].strip()
+            after_char = seg[close_idx + 2 : close_idx + 3]
+            if not inner:
+                rebuilt.append(before)
+                pos = close_idx + 2
+                continue
+            rebuilt.append(before)
+            # Ensure a space before opening ** if glued to a preceding word character
+            if before and before[-1].isalnum():
+                rebuilt.append(" ")
+            rebuilt.append(f"**{inner}**")
+            # Ensure a space after closing ** when immediately followed by a word character
+            # (fixes CommonMark flanking delimiter failures like `**Check.**Have` or `**App**works`)
+            if after_char and after_char.isalnum():
+                rebuilt.append(" ")
+            pos = close_idx + 2
+        out_parts.append("".join(rebuilt))
+    return "".join(out_parts)
+
+
 def clean_enterprise_markdown(text: str) -> str:
     """Deterministic Formatting Agent sanitizer: removes emojis/smileys & LLM filler."""
     if not text:
@@ -397,7 +448,7 @@ def clean_enterprise_markdown(text: str) -> str:
         if not in_fence:
             line = re.sub(r"^(#{1,6}\s+)\s+", r"\1", line)
             line = re.sub(r"^([-*]\s+)\s+", r"\1", line)
-            line = re.sub(r"\*\*\s+([^*\n]+?)\*\*", r"**\1**", line)
+            line = _normalize_bold_spans(line)
             line = re.sub(r"<br\s*/?>", " · ", line, flags=re.IGNORECASE)
         out.append(line)
     return "\n".join(out).strip()

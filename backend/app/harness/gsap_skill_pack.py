@@ -810,17 +810,20 @@ def build_gsap_motion_studio_default() -> dict[str, Any]:
             "Use whenever a user asks for an animated dashboard, executive infographic, interactive presentation, "
             "slide deck, architecture flow, or motion graphic — matching the Optimus Light & Dark mode design system."
         ),
-        "compatibility": "All Optimus users (70/30 Live Preview Canvas · Light & Dark Mode · Offline GSAP 3.12.7)",
+        "compatibility": "All Optimus users (70/30 Live Preview Canvas · Light & Dark Mode · Offline GSAP 3 + DrawSVG + MotionPath)",
         "license": "Pfizer Internal / GSAP Standard",
+        "version": "2.0.0",
+        "upgrade_if_version_differs": True,
         "scope": "global",
         "target_agents": ["prime", "browser", "data-analyst"],
         "source_summary": "Official Optimus Standard Skill (GSAP 3 + greensock/gsap-skills + Pfizer Light/Dark Templates)",
         "workflow_steps": [
             "Classify the request: animated dashboard, infographic, presentation/slide deck, architecture diagram, or workflow.",
             "Read `references/optimus-design-tokens.md` and the matching section of `references/patterns.md`.",
-            "For uploaded CSV/XLSX/JSON/PDF data dashboards or infographics, call `generate_html_dashboard` (or `update_html_dashboard` for live edits); for slide decks/presentations, call `generate_html_presentation` (or customize `assets/presentation-template.html`); for bespoke motion graphics, base your single-file HTML on `assets/template.html` with `<!-- OPTIMUS_GSAP_INLINE -->`.",
-            "Always match the Optimus Pfizer Light & Dark mode template with a working Light/Dark theme switcher, GSAP 3 timeline controls, and `gsap.matchMedia()` reduced-motion accessibility.",
-            "Immediately verify the generated `.html` file using `browser_open(url='<filename>.html')` to guarantee 0 console errors and 0 blocked requests.",
+            "For uploaded CSV/XLSX/JSON/PDF data dashboards or infographics, call `generate_html_dashboard` (or `update_html_dashboard` for live edits); for executive/conceptual/storytelling slide decks & PPTs, author a bespoke 1920x1080 scaled single-file HTML/SVG/GSAP deck directly via `write_session_file('presentation.html', html)` following `references/keynote-deck-playbook.md` (with `<!-- OPTIMUS_GSAP_INLINE -->`, `<!-- OPTIMUS_DRAW_SVG_INLINE -->`, `<!-- OPTIMUS_MOTION_PATH_INLINE -->` — use `generate_html_presentation(source_file=...)` only when auto-synthesizing from an uploaded tabular/PDF file).",
+            "Give EVERY slide its own bespoke working visual diagram or animated simulation (sweeping story arc, animated queue-vs-stream simulation, layered architecture with routing packets, live-timed pipeline with stage lighting & checkmarks, ROI count-ups + pulsing roadmap) — never repeat a generic card grid across slides.",
+            "Always match the Optimus Pfizer Blue & Cyan/Teal Light & Dark design system with a working Light/Dark toggle, `display: none` on inactive slides, `gradientUnits='userSpaceOnUse'` on SVG gradients, `Escape` fullscreen bridge, `gsap.context()` cleanup, and reduced-motion accessibility.",
+            "Immediately verify the generated `.html` file using `browser_open(url='<filename>.html')` so Optimus's automated multi-slide Visual QA Audit confirms `verified_ok=True` (0 console errors, 0 failed requests, 0 visual/layout defects).",
         ],
         "boundaries": [
             "NEVER load GSAP or Google Fonts from external CDNs in final enterprise outputs; use `<!-- OPTIMUS_GSAP_INLINE -->` (Optimus auto-inlines official vendored GSAP 3.12.7 offline).",
@@ -850,9 +853,36 @@ def build_gsap_motion_studio_default() -> dict[str, Any]:
                 "# Runtime Tool Selection & Visual Verification\n\n"
                 "1. **Uploaded Data / PDF -> Animated Dashboard or Infographic:** Call `generate_html_dashboard(source_file=..., style='infographic'|'executive', theme='light'|'dark')`.\n"
                 "2. **Iterative Live Dashboard Edits:** Call `update_html_dashboard(filename=..., add_charts=[...], table_filters=True, theme='dark'|'light', style='infographic'|'executive')`.\n"
-                "3. **Interactive Presentations / Slide Decks (with or without uploaded files):** Call `generate_html_presentation(filename='presentation.html', title=..., subtitle=..., slides=[...], theme='light'|'dark')`.\n"
-                "4. **Custom Bespoke Motion Infographics / Architecture Flows:** Use `write_session_file('<name>.html', html)` starting from `assets/template.html` (keeping `<!-- OPTIMUS_GSAP_INLINE -->` and the Light/Dark toggle).\n"
-                "5. **Mandatory Verification:** Always run `browser_open(url='<filename>.html')` immediately after creating or updating HTML to verify 0 console errors and capture a crisp visual check.\n"
+                "3. **Bespoke Executive Presentations / PPTs (DEFAULT for conceptual, architecture, business & strategy decks):** Read `references/keynote-deck-playbook.md` and author a bespoke 1920x1080 scaled single-file HTML/SVG/GSAP presentation directly via `write_session_file('presentation.html', html)` using offline `<!-- OPTIMUS_GSAP_INLINE -->`, `<!-- OPTIMUS_DRAW_SVG_INLINE -->`, and `<!-- OPTIMUS_MOTION_PATH_INLINE -->`. Every slide must feature a custom working visual simulation/diagram (`s1()..sN()`), Pfizer Blue/Cyan/Teal Light & Dark toggle, bottom controls (`Prev/Next/Pips/Replay/Pause/Speed/Theme`), and `Escape` fullscreen bridge.\n"
+                "4. **Quick Auto-Synthesized Deck from Uploaded File:** Call `generate_html_presentation(filename='presentation.html', source_file=..., theme='light'|'dark')` when summarizing an uploaded CSV/XLSX/PDF directly.\n"
+                "5. **Mandatory Multi-Slide Visual QA:** Always run `browser_open(url='<filename>.html')` immediately after saving to verify `verified_ok=True` (0 console errors, 0 failed requests, and 0 layout/connector/overlap/contrast defects across all slides).\n"
+            ),
+            "references/keynote-deck-playbook.md": (
+                "# Keynote-Grade Bespoke HTML Presentation Blueprint (1920x1080 Scaled Stage)\n\n"
+                "## Core Craft Principles (Board-Ready Visual Storytelling)\n"
+                "- **One clear idea per slide, motion explains cause -> effect.** Avoid repetitive text boxes; make each slide's center a bespoke working SVG diagram or animated simulation tailored to the topic.\n"
+                "- **Fixed 1920x1080 virtual `#stage` scaled cleanly to fit `#viewport`:** `const k = Math.min(vp.clientWidth / 1920, vp.clientHeight / 1080) * 0.97; stage.style.transform = 'translate(-50%,-50%) scale(' + k + ')';`. This guarantees crisp typography, generous margins, and zero awkward responsive wrapping at any screen size.\n"
+                "- **Pfizer Blue + Optimus Gradient Palette (Light & Dark Mode Toggle):**\n"
+                "  - Dark Mode (boardroom showcase): deep navy ground `#0b1433`, elevated panels `#111c44` / `#16235a`, borders `#263673`, Pfizer Cobalt `#0000c9` / `#3b4fd8` / `#8396ff`, Optimus Cyan/Teal `#00a8e1` / `#4fc1c6` for positive/real-time flow, Warm Amber `#f29a3f` / Coral `#e8452c` for bottlenecks/pain points.\n"
+                "  - Light Mode: `#eef3fc` backdrop, `#ffffff` stage, `#050038` ink, Pfizer Cobalt `#0000c9` -> Electric `#0052ff` -> Cyan `#00a8e1` -> Teal `#0fbcb0`.\n"
+                "  - Include a Light/Dark toggle button (`D` key or dock button) toggling `data-theme='dark'|'light'`.\n\n"
+                "## Bespoke Per-Slide Animation Archetypes (Tailor to Topic)\n"
+                "1. **Slide 1 (Cover):** Full-width sweeping SVG Story Arc (e.g. Today -> The Shift -> Tomorrow) or bespoke topic visual where `DrawSVGPlugin` draws the gradient curve while `MotionPathPlugin` rides a glowing orb along it and pops milestone beats in sync.\n"
+                "2. **Comparison / Problem vs Solution:** Side-by-side working simulations — left panel animates the real pain (piling queue, ticking clock, error bar shaking/failing, delay counter); right panel animates the smooth continuous target state (streaming glowing orbs flashing downstream systems live).\n"
+                "3. **Architecture / How It Works:** Multi-tier banded SVG (`Layer 1 -> Layer 2 -> Layer 3`) with horizontal bus/stream pipe and `MotionPathPlugin` packets routing across layers, pulsing destination nodes when packets arrive.\n"
+                "4. **End-to-End Flow / Pipeline:** Live elapsed timer counting up as a glowing token hops stage-to-stage, lighting up each stage card, popping timing chips and staggered checkmarks, followed by dramatic before/after comparison bars.\n"
+                "5. **ROI / Impact / Roadmap:** Animated KPI count-ups (`tabular-nums`) + animated horizontal progress roadmap with pulsing active milestone ring + crisp executive Decision Ask banner.\n\n"
+                "## Offline Reliability & Visual QA Rules (Mandatory)\n"
+                "- **Zero External CDNs / Fonts:** Use system display/sans stacks (`\"Plus Jakarta Sans\", \"Inter\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif`) and include ONLY these offline markers right before your script:\n"
+                "  ```html\n"
+                "  <!-- OPTIMUS_GSAP_INLINE -->\n"
+                "  <!-- OPTIMUS_DRAW_SVG_INLINE -->\n"
+                "  <!-- OPTIMUS_MOTION_PATH_INLINE -->\n"
+                "  ```\n"
+                "  Then call `gsap.registerPlugin(DrawSVGPlugin, MotionPathPlugin);` inside your `<script>`.\n"
+                "- **Zero Ghost Artifacts:** Hide inactive slides with `display: none` (active/transitioning slide uses `display: block`), NOT `visibility: hidden` (which leaks SVG `<filter>` rectangles in Chromium). Use `gsap.context()` per slide and revert on exit.\n"
+                "- **Visible SVG Gradients & Crisp Borders:** Always set `gradientUnits=\"userSpaceOnUse\"` with explicit coordinates on every `<linearGradient>` (so horizontal/vertical paths never turn invisible). Wrap any card accent stripe inside an SVG `<clipPath>` matching the card `rx`.\n"
+                "- **Controls & Escape Fullscreen Bridge:** Bottom dock with `Prev (#prev)`, slide counter, clickable pips, `Next (#next)`, `Replay`, `Pause/Play`, `Speed (0.5x–2x)`, and `Light/Dark` button. Expose `window.go = go` so Optimus's automated Visual QA sweeps every slide, and handle `Escape` by posting `window.parent.postMessage({ type: 'optimus-exit-fullscreen' }, '*')`.\n"
             ),
             "references/provenance.md": (
                 "# Provenance\n\n"

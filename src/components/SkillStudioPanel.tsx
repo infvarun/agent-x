@@ -49,7 +49,19 @@ function groupFilesByFolder(files: SkillFileItem[]): { folder: string; items: Sk
     list.push(f);
     map.set(folder, list);
   }
-  const order = ["/", "references/", "scripts/", "examples/", "upstream/"];
+  const order = [
+    "/",
+    "prompts/",
+    "skills/",
+    "references/",
+    "agents/",
+    "evals/",
+    "eval-viewer/",
+    "scripts/",
+    "assets/",
+    "examples/",
+    "upstream/",
+  ];
   const entries = Array.from(map.entries()).map(([folder, items]) => ({
     folder,
     items: items.sort((a, b) => a.path.localeCompare(b.path)),
@@ -84,6 +96,8 @@ export function SkillStudioPanel({
   const [newFileOpen, setNewFileOpen] = useState(false);
   const [newFilePath, setNewFilePath] = useState("references/");
   const [metaOpen, setMetaOpen] = useState(false);
+  const [validationOpen, setValidationOpen] = useState(false);
+  const [optimizing, setOptimizing] = useState(false);
 
   // Metadata edit fields
   const [metaDisplayName, setMetaDisplayName] = useState("");
@@ -276,6 +290,34 @@ export function SkillStudioPanel({
     }
   }
 
+  async function handleOptimizeDescription() {
+    if (!detail) return;
+    setOptimizing(true);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        suggested_description: string;
+        rationale: string;
+        trigger_evals: Array<{ query: string; should_trigger: boolean }>;
+        used_ai: boolean;
+        skill?: SkillPackageDetail | null;
+      }>("POST", `/api/skills/${detail.id}/optimize-description`, {
+        apply: true,
+        model: genModel || undefined,
+      });
+      await Promise.all([refreshSkills(), refreshDetail(res.skill ?? undefined, { revalidate: !res.skill })]);
+      onSkillsChanged?.();
+      setNotice({
+        ok: true,
+        text: `Optimized trigger description for "${detail.display_name}" and saved ${res.trigger_evals.length} trigger evals to evals/trigger-evals.json.`,
+      });
+    } catch (err) {
+      setNotice({ ok: false, text: err instanceof Error ? err.message : "Failed to optimize trigger description" });
+    } finally {
+      setOptimizing(false);
+    }
+  }
+
   async function handleImportZip(file: File | undefined) {
     if (!file) return;
     setBusy(true);
@@ -342,7 +384,7 @@ export function SkillStudioPanel({
       setGenFiles([]);
       setNotice({
         ok: true,
-        text: `Generated standard Skill Package "${created.display_name}" (${created.file_count} files: SKILL.md, references/, examples/, upstream/SHA256SUMS).`,
+        text: `Generated standard Skill Package "${created.display_name}" (${created.file_count} files: SKILL.md, references/, examples/, evals/evals.json, upstream/SHA256SUMS).`,
       });
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : "Skill generation failed" });
@@ -388,7 +430,7 @@ export function SkillStudioPanel({
           <input
             ref={zipInputRef}
             type="file"
-            accept=".zip"
+            accept=".zip,.skill"
             style={{ display: "none" }}
             onChange={(e) => void handleImportZip(e.target.files?.[0])}
           />
@@ -397,9 +439,9 @@ export function SkillStudioPanel({
             className="btn btn-secondary btn-sm"
             disabled={busy}
             onClick={() => zipInputRef.current?.click()}
-            title="Import a standard multi-file Skill Package (.zip) containing SKILL.md"
+            title="Import a standard multi-file Skill Package (.zip or .skill), including plugin archives containing skills/<name>/SKILL.md"
           >
-            <Icon name="plus" size={13} /> Import .zip
+            <Icon name="plus" size={13} /> Import .zip / .skill
           </button>
           <button
             type="button"
@@ -527,6 +569,28 @@ export function SkillStudioPanel({
                       <span className={`pill ${detail.enabled ? "pill-success" : "pill-neutral"}`} style={{ fontSize: 10.5, padding: "1px 8px" }}>
                         {detail.enabled ? "Active" : "Disabled"}
                       </span>
+                      {detail.validation ? (
+                        <button
+                          type="button"
+                          className={`pill ${
+                            !detail.validation.valid
+                              ? "pill-coral"
+                              : detail.validation.warnings.length > 0
+                                ? "pill-yellow"
+                                : "pill-success"
+                          }`}
+                          style={{ fontSize: 10.5, padding: "1px 8px", cursor: "pointer", border: 0 }}
+                          onClick={() => setValidationOpen((v) => !v)}
+                          title="View skill-creator spec validation report"
+                        >
+                          <Icon name={detail.validation.valid ? "check" : "alert"} size={10} />{" "}
+                          {!detail.validation.valid
+                            ? `${detail.validation.errors.length} spec error${detail.validation.errors.length === 1 ? "" : "s"}`
+                            : detail.validation.warnings.length > 0
+                              ? `Valid · ${detail.validation.warnings.length} tip${detail.validation.warnings.length === 1 ? "" : "s"}`
+                              : `Spec valid (${detail.validation.passed}/${detail.validation.total})`}
+                        </button>
+                      ) : null}
                     </div>
                     <p style={{ fontSize: 12, color: "var(--slate)", marginTop: 3 }}>
                       {detail.description}
@@ -534,6 +598,16 @@ export function SkillStudioPanel({
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busy || optimizing}
+                      onClick={() => void handleOptimizeDescription()}
+                      title="Optimize SKILL.md trigger description & generate evals/trigger-evals.json using skill-creator rules"
+                    >
+                      <Icon name={optimizing ? "loader" : "sparkle"} size={13} className={optimizing ? "spin" : undefined} />{" "}
+                      {optimizing ? "Optimizing…" : "Optimize trigger"}
+                    </button>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
@@ -561,6 +635,56 @@ export function SkillStudioPanel({
                     </button>
                   </div>
                 </div>
+
+                {/* Collapsible skill-creator Spec Validation Drawer */}
+                {validationOpen && detail.validation ? (
+                  <div className="skill-meta-drawer" role="region" aria-label="Skill spec validation report">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <strong style={{ fontSize: 12.5, color: "var(--ink-deep)" }}>
+                        Skill Creator Spec Validation · Score {detail.validation.score}% ({detail.validation.passed}/
+                        {detail.validation.total} checks passed)
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                        onClick={() => setValidationOpen(false)}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 6 }}>
+                      {detail.validation.checks.map((chk) => (
+                        <div
+                          key={chk.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 7,
+                            padding: "6px 9px",
+                            borderRadius: "var(--r-md)",
+                            background: "var(--canvas)",
+                            border: "1px solid var(--hairline)",
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <span
+                            className={`pill ${
+                              chk.status === "pass" ? "pill-success" : chk.status === "warn" ? "pill-yellow" : "pill-coral"
+                            }`}
+                            style={{ fontSize: 9.5, padding: "1px 6px", flexShrink: 0, marginTop: 1 }}
+                          >
+                            {chk.status}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <strong style={{ display: "block", color: "var(--ink-deep)" }}>{chk.label}</strong>
+                            <span style={{ color: "var(--slate)", lineHeight: 1.35 }}>{chk.detail}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
 
                 {/* Collapsible Package Metadata & Target Agent Assignment */}
                 {metaOpen ? (
@@ -844,15 +968,21 @@ export function SkillStudioPanel({
                 Generate Standard Multi-File Skill Package
               </strong>
               <p style={{ fontSize: 12.5, color: "var(--slate)", marginTop: 2 }}>
-                Upload PDF SOPs, scripts/code, and raw instructions. Optimus extracts and packages them into the
-                standard agent format (<code className="mono">SKILL.md</code> + <code className="mono">references/</code> +{" "}
+                Upload PDF SOPs, scripts/code, and raw instructions. Powered by the standard{" "}
+                <code className="mono">skill-creator</code> playbook, Optimus generates and validates{" "}
+                <code className="mono">SKILL.md</code> + <code className="mono">references/</code> +{" "}
                 <code className="mono">scripts/</code> + <code className="mono">examples/</code> +{" "}
-                <code className="mono">upstream/SHA256SUMS</code>).
+                <code className="mono">evals/evals.json</code> + <code className="mono">upstream/SHA256SUMS</code>.
               </p>
             </div>
-            <span className="pill pill-pfizer mono" style={{ fontSize: 11 }}>
-              /{slugPreview(genName)}/SKILL.md
-            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className="pill pill-teal" style={{ fontSize: 10.5 }}>
+                <Icon name="check" size={11} /> skill-creator spec
+              </span>
+              <span className="pill pill-pfizer mono" style={{ fontSize: 11 }}>
+                /{slugPreview(genName)}/SKILL.md
+              </span>
+            </div>
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 140px 160px", gap: 10 }}>

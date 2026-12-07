@@ -1097,8 +1097,17 @@ function VisualizationStage({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setFullscreen(false);
     };
+    const onMsg = (e: MessageEvent) => {
+      if (e.data && typeof e.data === "object" && (e.data as { type?: string }).type === "optimus-exit-fullscreen") {
+        setFullscreen(false);
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("message", onMsg);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("message", onMsg);
+    };
   }, [fullscreen]);
 
   useEffect(() => {
@@ -1226,13 +1235,19 @@ function VisualizationStage({
           </button>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className={fullscreen ? "btn btn-primary btn-sm preview-exit-fs-btn" : "btn btn-secondary btn-sm"}
             style={{ height: 30, padding: "0 10px", fontSize: 12 }}
             onClick={() => setFullscreen((f) => !f)}
-            title={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+            title={fullscreen ? "Exit fullscreen (Esc)" : "Fullscreen"}
             aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
           >
             <Icon name={fullscreen ? "close" : "maximize"} size={13} />
+            {fullscreen ? (
+              <>
+                <span>Exit Fullscreen</span>
+                <kbd className="preview-kbd">Esc</kbd>
+              </>
+            ) : null}
           </button>
           <button
             type="button"
@@ -1639,7 +1654,7 @@ export function ResultView({
                   <span>Session auto-allow active:</span>
                   {turn.sessionPermissions.map((perm) => (
                     <span key={perm} className="pill pill-success mono" style={{ fontSize: 10.5, padding: "2px 8px" }}>
-                      {perm}
+                      {perm === "*" ? "All non-destructive tools" : perm}
                     </span>
                   ))}
                 </div>

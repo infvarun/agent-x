@@ -8,6 +8,7 @@ import type {
   AuthConfig,
   CopilotMode,
   ProvidersPayload,
+  ReasoningEffort,
   Team,
   TeamApp,
   UsageStats,
@@ -23,9 +24,12 @@ import { HomeView } from "./views/HomeView";
 import { LoginView } from "./views/LoginView";
 import { TeamSetupView } from "./views/TeamSetupView";
 import { WorkspaceView } from "./views/WorkspaceView";
+import { emitComposerInsert, onOpenSkillHelp } from "./lib/skillBus";
+import { dismissMascotStatus, getMascotSignal, subscribeMascot, type MascotBubble } from "./lib/mascotBus";
 
 const AppConfigView = lazy(() => import("./views/AppConfigView"));
 const ProviderSettingsModal = lazy(() => import("./components/ProviderSettingsModal"));
+const SkillHelpModal = lazy(() => import("./components/SkillHelpModal"));
 
 type View = "home" | "teams" | "add-app" | "configure" | "workspace" | "admin" | "approvals";
 
@@ -256,8 +260,10 @@ function OptimusShell() {
   const [teamViewMode, setTeamViewMode] = useState<"onboard" | "manage">("onboard");
   const [manageTeamId, setManageTeamId] = useState<number | null>(null);
   const [mutedCallout, setMutedCallout] = useState<string>("");
-  const [model, setModel] = useState<string>("");
+  const [model, setModel] = useState<string>("auto");
+  const [effort, setEffort] = useState<ReasoningEffort>("auto");
   const [mode, setMode] = useState<CopilotMode>("Agent");
+  const [mascotBubble, setMascotBubble] = useState<MascotBubble | null>(() => getMascotSignal().bubble);
   const [agentSlug, setAgentSlug] = useState<string>("prime");
   const [workspaceChatActive, setWorkspaceChatActive] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -267,6 +273,8 @@ function OptimusShell() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [mascotMenuOpen, setMascotMenuOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpInitialCmd, setHelpInitialCmd] = useState<string | undefined>(undefined);
 
   // Page 3 & 4 — Real FLIP Animation refs for Flying Mascot + Team/App arrival!
   const shellRef = useRef<HTMLDivElement>(null);
@@ -401,11 +409,9 @@ function OptimusShell() {
   }, [authed, mascotInCanvas, mascotInWorkspaceIdle, view]);
 
   useEffect(() => {
-    if (!model && providers) {
-      const available = providers.available_models;
-      const preferred = available.find((m) => m.ref === providers.default_model) ?? available[0];
-      if (preferred) setModel(preferred.ref);
-      else if (providers.default_model) setModel(providers.default_model);
+    if (!providers) return;
+    if (model && model !== "auto" && !providers.available_models.some((m) => m.ref === model)) {
+      setModel("auto");
     }
   }, [model, providers]);
 
@@ -438,6 +444,23 @@ function OptimusShell() {
     };
   }, [mascotMenuOpen]);
 
+  useEffect(
+    () =>
+      onOpenSkillHelp((cmd) => {
+        setHelpInitialCmd(cmd);
+        setHelpOpen(true);
+      }),
+    [],
+  );
+
+  useEffect(
+    () =>
+      subscribeMascot((sig) => {
+        setMascotBubble(sig.bubble);
+      }),
+    [],
+  );
+
   const handleSignOut = useCallback(() => {
     const idToken = getStoredIdToken();
     const logoutUrl = authConfig?.oauth_logout_url;
@@ -449,6 +472,7 @@ function OptimusShell() {
     setPickerOpen(false);
     setSettingsOpen(false);
     setUsageOpen(false);
+    setHelpOpen(false);
     setView("home");
     setTeamId(null);
     setAppId(null);
@@ -489,7 +513,12 @@ function OptimusShell() {
     );
   }
 
-  const availableModels = providers?.available_models ?? [];
+  const defaultProviderId = (providers?.default_model ?? "").split("/")[0] || "";
+  const availableModels = [...(providers?.available_models ?? [])].sort((a, b) => {
+    if (a.provider_id === defaultProviderId && b.provider_id !== defaultProviderId) return -1;
+    if (b.provider_id === defaultProviderId && a.provider_id !== defaultProviderId) return 1;
+    return 0;
+  });
 
   // Auto-onboarding prompt only appears when user has 0 teams OR (is Lead/Admin with 0 apps)
   const hasAnyTeam = myTeams.length > 0;
@@ -569,6 +598,22 @@ function OptimusShell() {
                 {mascotElement}
               </button>
 
+              {mascotBubble && !mascotMenuOpen ? (
+                <button
+                  type="button"
+                  key={mascotBubble.id}
+                  className={`mascot-status-bubble tone-${mascotBubble.tone}`}
+                  onClick={dismissMascotStatus}
+                  title="Click to dismiss"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="mascot-status-nub" aria-hidden="true" />
+                  <span className="mascot-status-dot" aria-hidden="true" />
+                  <span>{mascotBubble.text}</span>
+                </button>
+              ) : null}
+
               {mascotMenuOpen ? (
                 <div className="mascot-menu" role="dialog" aria-label="How can Prime help you?">
                   <div className="callout-nub" />
@@ -591,8 +636,28 @@ function OptimusShell() {
                   <div className="mascot-menu-list">
                     <button
                       type="button"
-                      className="mascot-menu-item stagger-item"
+                      className="mascot-menu-item is-featured stagger-item"
                       style={{ ["--i" as string]: 0 }}
+                      onClick={() => {
+                        setMascotMenuOpen(false);
+                        setHelpInitialCmd(undefined);
+                        setHelpOpen(true);
+                      }}
+                    >
+                      <span className="tile-icon" style={{ width: 34, height: 34 }}>
+                        <Icon name="sparkle" size={16} />
+                      </span>
+                      <span className="mascot-menu-copy">
+                        <strong>Know what skill to use</strong>
+                        <small>Browse /slash skills, examples &amp; connectors</small>
+                      </span>
+                      <Icon name="arrow" size={14} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="mascot-menu-item stagger-item"
+                      style={{ ["--i" as string]: 1 }}
                       onClick={() => openOnboarding("team")}
                     >
                       <span className="tile-icon" style={{ width: 34, height: 34 }}>
@@ -769,6 +834,25 @@ function OptimusShell() {
         </div>
 
         <div className="topbar-right">
+          <button
+            type="button"
+            className="context-chip"
+            onClick={() => {
+              setHelpInitialCmd(undefined);
+              setHelpOpen(true);
+            }}
+            style={
+              helpOpen
+                ? { borderColor: "var(--pfizer)", background: "rgba(0, 0, 201, 0.08)", color: "var(--pfizer)" }
+                : undefined
+            }
+            aria-label="Help — Know what skill to use"
+            title="Skill Guide & Documentation (/slash commands)"
+          >
+            <Icon name="book" size={14} />
+            <span style={{ fontWeight: 700 }}>Help</span>
+          </button>
+
           {/* Admin Super-User Control Center or Site Manager Approvals Shortcut */}
           {user.is_admin ? (
             <button
@@ -1039,6 +1123,8 @@ function OptimusShell() {
               model={model}
               models={availableModels}
               onModel={setModel}
+              effort={effort}
+              onEffort={setEffort}
               mode={mode}
               onMode={setMode}
               onConfigureApp={(a) => {
@@ -1054,6 +1140,7 @@ function OptimusShell() {
                 setView("workspace");
               }}
               onOpenTeamOnboarding={() => openOnboarding("team")}
+              onOpenAppOnboarding={() => openOnboarding("app")}
             />
           ) : null}
 
@@ -1131,8 +1218,8 @@ function OptimusShell() {
               agents={agents ?? []}
               onProvidersUpdated={(next) => {
                 void mutateProviders(next, false);
-                if (next.available_models.length && !next.available_models.some((m) => m.ref === model)) {
-                  setModel(next.available_models[0].ref);
+                if (model !== "auto" && next.available_models.length && !next.available_models.some((m) => m.ref === model)) {
+                  setModel("auto");
                 }
               }}
               onAgentsChanged={() => void mutateAgents()}
@@ -1219,6 +1306,8 @@ function OptimusShell() {
               model={model}
               models={availableModels}
               onModel={setModel}
+              effort={effort}
+              onEffort={setEffort}
               mode={mode}
               onMode={setMode}
               mascot={mascotInWorkspaceIdle ? mascotElement : null}
@@ -1281,6 +1370,23 @@ function OptimusShell() {
 
       {usageOpen ? <UsageModal onClose={() => setUsageOpen(false)} /> : null}
 
+      {helpOpen ? (
+        <Suspense fallback={null}>
+          <SkillHelpModal
+            initialCommand={helpInitialCmd}
+            onClose={() => setHelpOpen(false)}
+            onTryCommand={(cmd) => {
+              const needsNav = view !== "home" && view !== "workspace";
+              setHelpOpen(false);
+              if (needsNav) setView("home");
+              window.setTimeout(() => {
+                emitComposerInsert(`${cmd.command} `);
+              }, needsNav ? 60 : 0);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
       {settingsOpen ? (
         <Suspense fallback={null}>
           <ProviderSettingsModal
@@ -1290,8 +1396,8 @@ function OptimusShell() {
             initialTab={settingsTab}
             onUpdated={(next) => {
               void mutateProviders(next, false);
-              if (next.available_models.length && !next.available_models.some((m) => m.ref === model)) {
-                setModel(next.available_models[0].ref);
+              if (model !== "auto" && next.available_models.length && !next.available_models.some((m) => m.ref === model)) {
+                setModel("auto");
               }
             }}
             onAgentsChanged={() => void mutateAgents()}

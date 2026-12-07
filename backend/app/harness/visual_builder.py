@@ -48,8 +48,21 @@ def _clean_mermaid(raw: str, visual_type: str, title: str, steps: list[dict[str,
             header_low.startswith(k)
             for k in ("sequencediagram", "flowchart", "graph ", "statediagram", "erdiagram", "classdiagram")
         ):
+            if header_low.startswith("sequencediagram"):
+                # Mermaid 11 treats `;` as a statement delimiter in sequenceDiagram and `#` as entity start
+                fixed_lines: list[str] = []
+                for ln in txt.splitlines():
+                    s_ln = ln.strip()
+                    if not s_ln or s_ln.startswith("%%"):
+                        fixed_lines.append(ln)
+                        continue
+                    # Preserve line indentation while replacing `;` inside message/note/block text
+                    ln_safe = ln.replace(";", " — ").replace("#", "No. ")
+                    fixed_lines.append(ln_safe)
+                return "\n".join(fixed_lines)
             if header_low.startswith(("flowchart", "graph ")):
                 txt = re.sub(r"([A-Za-z0-9_]+)\[([^\]\n]+)\]", _quote_label, txt)
+                return txt
             return txt
 
     # Build a crisp fallback Mermaid diagram from `steps` and `title` when `mermaid_code` is empty
@@ -376,11 +389,11 @@ def build_solution_visualization(
   .diagram-stage {{
     width: 100%;
     overflow: auto;
-    min-height: 220px;
+    min-height: 240px;
     display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 14px 8px;
+    align-items: flex-start;
+    justify-content: flex-start;
+    padding: 18px 14px;
     border-radius: 12px;
     background: var(--surface-soft);
     border: 1px solid var(--line);
@@ -388,11 +401,11 @@ def build_solution_visualization(
   .diagram-zoom {{
     transform-origin: center top;
     transition: transform 180ms ease;
-    width: 100%;
+    min-width: 100%;
     display: flex;
     justify-content: center;
   }}
-  .diagram-zoom svg {{ max-width: 100%; height: auto; }}
+  .diagram-zoom svg {{ max-width: 100%; height: auto; display: block; margin: 0 auto; }}
 
   .flow-wrap {{ display: flex; align-items: stretch; gap: 0; flex-wrap: wrap; }}
   .flow-step {{
@@ -560,10 +573,31 @@ async function renderMermaidDiagram() {{
   }}
 
   const dark = isDark();
+  window.__OPTIMUS_MERMAID_ERROR__ = null;
+  host.removeAttribute("data-mermaid-error");
+  // Remove any orphan error SVGs Mermaid 11 might have injected into document.body
+  document.querySelectorAll('svg[aria-roledescription="error"], [id^="doptmmd_"]').forEach((el) => el.remove());
+
   window.mermaid.initialize({{
     startOnLoad: false,
     securityLevel: "loose",
+    suppressErrorRendering: true,
     theme: "base",
+    sequence: {{
+      useMaxWidth: true,
+      diagramMarginX: 28,
+      diagramMarginY: 18,
+      actorMargin: 44,
+      boxMargin: 12,
+      messageMargin: 36,
+      wrap: true
+    }},
+    flowchart: {{
+      useMaxWidth: true,
+      htmlLabels: true,
+      curve: "basis",
+      padding: 14
+    }},
     themeVariables: dark
       ? {{
           background: "#172242",
@@ -610,15 +644,12 @@ async function renderMermaidDiagram() {{
     host.innerHTML = renderedSvg;
     document.getElementById("svgBtn").style.display = renderedSvg ? "inline-flex" : "none";
   }} catch (err) {{
-    // Fallback safe flowchart if custom Mermaid had syntax edge case
-    try {{
-      const fb = "flowchart LR\\n  A[\\"Incident / Request\\"] --> B[\\"Root Cause Analysis\\"] --> C[\\"Remediation Plan\\"] --> D[\\"Verified Recovery\\"]";
-      const out = await window.mermaid.render("optmmd_fb_" + Date.now(), fb);
-      renderedSvg = out.svg || "";
-      host.innerHTML = renderedSvg;
-    }} catch (e2) {{
-      host.innerHTML = `<pre style="font-size:12px;color:var(--slate)">${{esc(SPEC.mermaid)}}</pre>`;
-    }}
+    // Clean up any error SVG Mermaid injected into body and surface error transparently for Visual QA
+    document.querySelectorAll('svg[aria-roledescription="error"], [id^="doptmmd_"]').forEach((el) => el.remove());
+    const errMsg = (err && (err.message || String(err))) || "Mermaid syntax error";
+    window.__OPTIMUS_MERMAID_ERROR__ = errMsg;
+    host.setAttribute("data-mermaid-error", "true");
+    host.innerHTML = `<div style="padding:14px 16px;border-radius:10px;border:1px solid var(--coral);background:rgba(214,54,54,0.08);color:var(--coral);font-size:12.5px;max-width:100%"><strong>Diagram Syntax Error:</strong> ${{esc(errMsg)}}<pre style="margin-top:8px;font-size:11px;color:var(--slate);white-space:pre-wrap">${{esc(SPEC.mermaid)}}</pre></div>`;
   }}
 }}
 
@@ -650,10 +681,18 @@ function runGsapMotion() {{
 
   document.querySelectorAll(".stat-num").forEach((el) => tl.add(countUp(el), "kpiCount"));
 
-  const mmdNodes = document.querySelectorAll("#mermaidHost svg .node, #mermaidHost svg .actor, #mermaidHost svg g.messageText");
-  if (mmdNodes.length) {{
-    tl.fromTo("#diagramCard", {{ opacity: 0, y: 16 }}, {{ opacity: 1, y: 0, clearProps: "transform,opacity" }}, "-=0.22")
-      .fromTo(mmdNodes, {{ opacity: 0, y: 10 }}, {{ opacity: 1, y: 0, stagger: 0.04, duration: 0.36, clearProps: "transform,opacity" }}, "-=0.22");
+  // IMPORTANT: Never animate `y` or `clearProps: "transform"` on Mermaid SVG `.node` / `.actor` elements
+  // because Mermaid positions them via SVG `transform="translate(x,y)"`! Animate opacity & edge strokes safely.
+  const mmdNodes = document.querySelectorAll("#mermaidHost svg .node, #mermaidHost svg .actor, #mermaidHost svg .messageText, #mermaidHost svg .note");
+  const mmdEdges = document.querySelectorAll("#mermaidHost svg .flowchart-link, #mermaidHost svg .messageLine0, #mermaidHost svg .messageLine1");
+  if (mmdNodes.length || mmdEdges.length) {{
+    tl.fromTo("#diagramCard", {{ opacity: 0, y: 14 }}, {{ opacity: 1, y: 0, clearProps: "transform,opacity" }}, "-=0.22");
+    if (mmdNodes.length) {{
+      tl.fromTo(mmdNodes, {{ opacity: 0 }}, {{ opacity: 1, stagger: 0.035, duration: 0.34, clearProps: "opacity" }}, "-=0.22");
+    }}
+    if (mmdEdges.length) {{
+      tl.fromTo(mmdEdges, {{ opacity: 0 }}, {{ opacity: 1, stagger: 0.025, duration: 0.28, clearProps: "opacity" }}, "-=0.26");
+    }}
   }}
   const flowSteps = document.querySelectorAll(".flow-step");
   if (flowSteps.length) {{

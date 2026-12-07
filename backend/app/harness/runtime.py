@@ -33,6 +33,7 @@ from .model_routing import resolve_task_model
 from .providers import ProviderError, ProviderRegistry, get_provider_registry
 from .safety import check_destructive_command
 from .session_memory import ensure_session_context_initialized, read_session_memory
+from .curated_skills_pack import resolve_slash_command_directive
 from .skill_store import list_enabled_skill_packages
 from .tools import TOOL_BY_NAME, ToolContext, custom_tools_for_app, describe_action, execute_tool, schemas_for_mode
 from .copilot_sdk_runtime import stream_copilot_sdk_turn
@@ -114,17 +115,19 @@ def _build_system_prompt(
             "Whenever a user asks for an animated dashboard, infographic, presentation / slide deck, or solution visualization (sequence diagram, flowchart, workflow infographic), ALWAYS follow Optimus's standard `gsap-motion-studio` visual design (Pfizer Digital Cobalt/Teal Light & Dark Mode with instant runtime theme toggle and offline GSAP 3 + MermaidJS choreography): "
             "use `generate_solution_visual` (MermaidJS + GSAP) to visualize an operational solution, RCA, sequence diagram, decision flowchart, architecture diagram, or animated workflow infographic; "
             "use `generate_html_dashboard` for uploaded CSV, XLSX, JSON, or PDF (`.pdf`) files — pass the `.pdf` filename directly with `style='infographic'` (NEVER convert a PDF into a CSV first!); "
-            "use `generate_html_presentation` for interactive 16:9 animated slide decks / presentations (either with structured `slides=[...]` or synthesized from an uploaded `source_file`); "
+            "for executive, conceptual, architecture, or storytelling 16:9 animated slide decks / PPTs (`/presentation`), FIRST read `read_skill_file('gsap-motion-studio', 'references/keynote-deck-playbook.md')` and author a bespoke, agency-grade 1920x1080 scaled single-file HTML/SVG/GSAP presentation directly via `write_session_file('presentation.html', html)` using offline `<!-- OPTIMUS_GSAP_INLINE -->`, `<!-- OPTIMUS_DRAW_SVG_INLINE -->`, and `<!-- OPTIMUS_MOTION_PATH_INLINE -->` (giving every slide its own working animated visual/simulation — story arc cover, queue-vs-stream comparison, layered architecture packet routing, live-timed pipeline, ROI roadmap — with Pfizer Blue/Cyan/Teal Light & Dark toggle, `display: none` on inactive slides, `window.go`, and `Escape` fullscreen bridge; use `generate_html_presentation(source_file=...)` only when quickly synthesizing from an uploaded tabular/PDF file); "
             "or use `write_session_file('<name>.html', ...)` based on `gsap-motion-studio/assets/template.html` (with `<!-- OPTIMUS_GSAP_INLINE -->` so GSAP 3 is automatically inlined offline). "
             "When a dashboard already exists in this conversation and the user requests ANY change (e.g. add a line graph, area chart, table filters, dark mode, infographic style, colors, highlights, title/insights), "
-            "ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`, `style='infographic'`) so the live preview updates immediately, then call `browser_open` on the filename to confirm 0 console errors.\n"
+            "ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`, `style='infographic'`) so the live preview updates immediately, then call `browser_open` on the filename to run the Visual QA Audit and confirm `verified_ok=True` (0 console errors and 0 layout/connector/overlap/contrast defects; if any issue is reported, fix it at the source rather than appending DOM-patching `<script>` hacks and re-verify).\n"
             "- LONG-RUNNING GOAL EXECUTION & SESSION MEMORY (`TODO.md` + `context.md`):\n"
             "  1. For ANY multi-step web browsing, research, comparison, or operational investigation task, FIRST analyze the user's request, conclude the exact final goal, and call `init_task_plan(goal=..., steps=[...], success_criteria=...)` to write `TODO.md` and `context.md` in this session's unique server folder.\n"
             "  2. Execute EVERY step in `TODO.md` sequentially using real tools. After each step, call `update_todo_step(step_number, status='done', evidence=...)` (and `update_session_context` for tables/prices/URLs) so your working memory stays accurate across long multi-step runs.\n"
             "  3. NEVER give up early or tell the user 'you can check the website / look for sale badges / check product pages yourself'! For web tasks, ALWAYS use `browser_query(query=...)` to find real `href` links & sorted prices on the page, follow relevant category/product URLs via `browser_open(url=...)` or `browser_click(...)`, use `browser_scroll` if items are below the fold, and ONLY finalize your reply once every step in `TODO.md` is `[x]` done (or genuinely blocked with concrete proof).\n"
+            "- SKILL CREATION, VALIDATION & EVALUATION (Standard Skill: `skill-creator`): "
+            "Whenever a user asks to create a new agent skill, convert an SOP or workflow into a skill, improve an existing skill, draft `evals/evals.json`, grade/benchmark skill outputs, or optimize a skill's trigger description, ALWAYS call `read_skill_file('skill-creator', 'SKILL.md')` first (and `references/schemas.md` / `references/optimus-adapter.md` / `agents/grader.md` as needed) and follow its workflow: capture intent -> craft a crisp kebab-case `name` and explicit trigger-oriented `description` (<=1024 chars, no `<` or `>`) -> keep `SKILL.md` under 500 lines using progressive disclosure into `references/`, `scripts/`, `examples/`, and `evals/evals.json` -> explain *why* rules matter in imperative prose.\n"
             "- FILE GENERATION (Solution-Driven Only): ONLY call `write_session_file(filename, content, description)` when the solution actually needs a downloadable file artifact (for example, a `.sql` script for data modification/queries, `.html` for dashboards/visualizations, `.csv`/`.json` for data exports, or `.py`/`.sh` for runnable scripts). NEVER write a default `.md` summary file unless the user explicitly asks for a Markdown document.\n"
             "- LIVE BROWSER AUTOMATION: Call `browser_open` / `browser_query` / `browser_click` / `browser_scroll` / `browser_type` / `browser_extract` / `browser_screenshot` to navigate real sites and extract grounded data.\n"
-            "- DYNATRACE DQL & LOGS: Author and run real DQL via `query_dynatrace_dql` or `search_dynatrace_logs`.\n"
+            "- DYNATRACE DQL & LOGS (Standard Skill: `dynatrace-grail-dql` v8.0.1): Read `read_skill_file('dynatrace-grail-dql', 'SKILL.md')` (and domain guides such as `skills/dt-dql-essentials/SKILL.md`, `skills/dt-obs-problems/SKILL.md`, or `prompts/dt-incident-response.prompt.md`) to avoid DQL syntax pitfalls (`loglevel`, `==`, `in()` on arrays, `rollup:` timeseries rules) and run real DQL via `query_dynatrace_dql` or `search_dynatrace_logs`.\n"
             "- SANDBOXED COMMANDS & ITSM WRITES (Human-Approval-Gated): Call `run_python_script`, `run_shell_command` (bash/sh/pwsh), "
             "or ServiceNow write tools (`add_work_note`, `update_incident`, `create_incident`, `create_change_request`). "
             "Never propose destructive commands; the harness asks the user (Allow Once / Allow for Session / Reject) before running."
@@ -161,7 +164,7 @@ def _build_system_prompt(
     if relevant_pkgs:
         pkg_lines = [
             f"- `{p['slug']}` ({p['display_name']} · {p['file_count']} files): {p['description']}"
-            for p in relevant_pkgs[:16]
+            for p in relevant_pkgs[:24]
         ]
         skill_packages_block = (
             "\nSTANDARD MULTI-FILE SKILL PACKAGES (when relevant, call `read_skill_file(skill_slug, 'SKILL.md')` first, then read referenced files under `references/`, `examples/`, or `scripts/`):\n"
@@ -270,9 +273,9 @@ def _build_system_prompt(
             "- Proactively guide them on how to use Optimus by reading the `optimus-platform-guide` Global Skill (`read_skill_file('optimus-platform-guide', 'SKILL.md')` and its `references/`).\n"
             "- Help them onboard right from chat using `list_joinable_teams` (public names/descriptions only), `config_request_join_team`, `config_onboard_team`, and `get_my_onboarding_status`.\n"
             "- When they upload a CSV, XLSX, PDF, or JSON file (or try the sample dataset) and ask for an interactive dashboard, animated infographic, presentation, or report (standard skill: `gsap-motion-studio` with Optimus Light & Dark mode):\n"
-            "  1. Call `generate_html_dashboard(source_file=<uploaded filename>, filename='dashboard.html', title=..., insights=[...], style='infographic' if PDF or infographic requested, charts=[...], table_filters=...)` directly on the uploaded `.pdf`, `.csv`, `.xlsx`, or `.json` file (NEVER manually convert a PDF to CSV first!), OR call `generate_html_presentation(filename='presentation.html', title=..., source_file=<uploaded filename>, slides=[...], theme='light'|'dark')` when an animated presentation / slide deck is requested.\n"
+            "  1. Call `generate_html_dashboard(source_file=<uploaded filename>, filename='dashboard.html', title=..., insights=[...], style='infographic' if PDF or infographic requested, charts=[...], table_filters=...)` directly on the uploaded `.pdf`, `.csv`, `.xlsx`, or `.json` file (NEVER manually convert a PDF to CSV first!), OR for conceptual/executive slide decks & PPTs read `read_skill_file('gsap-motion-studio', 'references/keynote-deck-playbook.md')` and write a bespoke 1920x1080 animated single-file HTML/SVG/GSAP deck via `write_session_file('presentation.html', html)` using `<!-- OPTIMUS_GSAP_INLINE -->`, `<!-- OPTIMUS_DRAW_SVG_INLINE -->`, and `<!-- OPTIMUS_MOTION_PATH_INLINE -->` (or call `generate_html_presentation(source_file=<uploaded filename>)` to auto-synthesize from an uploaded data file).\n"
             "  2. When a dashboard already exists in this conversation and the user asks for ANY modification (add line graph, add area chart, add filter in table, switch to dark/midnight mode, infographic style, highlight thresholds, change title/accent/insights), ALWAYS call `update_html_dashboard` (e.g. `add_charts=['line']`, `table_filters=True`, `theme='dark'`) instead of recreating a blank default dashboard or merely saying you changed it.\n"
-            "  3. Immediately visually verify the generated or updated HTML by calling `browser_open(url='dashboard.html')` (strictly local-only, network blocked) to confirm 0 console errors and capture a verification screenshot.\n"
+            "  3. Immediately visually verify the generated or updated HTML by calling `browser_open(url='dashboard.html')` (or `'presentation.html'`, strictly local-only, network blocked) to confirm `verified_ok=True` (0 console errors and 0 Visual QA layout, connector, border, overlap, contrast, or animation defects); if any defect is reported, fix the HTML at the source and re-verify before replying.\n"
             "  4. Optionally analyze data with `run_python_script` (isolated AST-validated sandbox — never attempt OS/network/DB imports).\n"
             "- NEVER attempt to browse external or intranet URLs (`http://` / `https://`); visual verification is strictly local-only for generated session HTML files.\n"
         )
@@ -561,7 +564,7 @@ async def _run_subagent(
                     sub_msgs.append({"role": "tool", "tool_call_id": call["id"], "name": tname, "content": json.dumps(err_res)})
                     continue
 
-            if tkind == "write" and tname not in session_perms:
+            if tkind == "write" and tname not in session_perms and "*" not in session_perms:
                 summary = describe_action(tname, targs, ctx)
                 action = PendingAction(
                     conversation_id=conversation.id,
@@ -598,6 +601,9 @@ async def _run_subagent(
                 })
                 continue
 
+            if pending_created:
+                break
+
             out_events.append(sse("tool_start", {"id": call_id, "tool": tname, "source": tsource, "agent": target_agent.name, "arguments": targs}))
             res, art = await execute_tool(session, ctx, tname, targs)
             tools_run.append(tname)
@@ -616,6 +622,9 @@ async def _run_subagent(
             })
             out_events.append(sse("tool_result", {"id": call_id, "tool": tname, "source": tsource, "agent": target_agent.name, "status": tstatus, "artifact": art}))
             sub_msgs.append({"role": "tool", "tool_call_id": call["id"], "name": tname, "content": json.dumps(res, default=str)})
+
+        if pending_created:
+            break
 
     return {
         "agent": target_agent.name,
@@ -637,6 +646,7 @@ async def _run_loop(
     initial_artifacts: list[dict[str, Any]] | None = None,
     initial_trace: list[dict[str, Any]] | None = None,
     initial_activities: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
 ) -> AsyncIterator[str]:
     registry = get_provider_registry()
     settings = get_settings()
@@ -688,6 +698,13 @@ async def _run_loop(
     allow_dash = is_feature_enabled(session, "first_comer_dashboard_studio")
     allow_code = is_feature_enabled(session, "first_comer_code_sandbox")
     system_prompt = _build_system_prompt(ctx, mode, incident_number, active_agent, specialists, skill_packages=skill_pkgs)
+    _, slash_directive = resolve_slash_command_directive(
+        latest_prompt,
+        {str(p.get("slug") or "") for p in skill_pkgs},
+        is_first_comer=ctx.is_first_comer,
+    )
+    if slash_directive:
+        system_prompt = f"{system_prompt}\n\n{slash_directive}"
     tools = schemas_for_mode(
         mode,
         has_app=ctx.app is not None,
@@ -771,6 +788,7 @@ async def _run_loop(
             icon_for_tool=_icon_for_tool,
             owner_agent_for_tool=_owner_agent_for_tool,
             derive_skill_and_diagram=_derive_skill_and_diagram,
+            reasoning_effort=reasoning_effort,
         ):
             yield chunk
         return
@@ -915,6 +933,10 @@ async def _run_loop(
             tool_source = spec.source if spec else (custom_spec.get("source", "Custom") if custom_spec else "Tool")
             owner_agent = _owner_agent_for_tool(tool_name, active_agent.name)
 
+            # If an earlier call in this batch already created a pending approval, skip remaining non-write calls
+            if pending_created and tool_kind != "write":
+                continue
+
             # Defer premature parallel SQL queries until inspect_database_schema returns real column names
             if tool_name == "run_readonly_sql_query" and batch_has_schema_inspect:
                 deferred = {
@@ -1048,8 +1070,8 @@ async def _run_loop(
                     session.commit()
                     continue
 
-                # Check "Allow for Session" permission before prompting!
-                if tool_name in session_perms:
+                # Check "Allow for Session" permission (specific tool or session-wide wildcard "*") before prompting!
+                if tool_name in session_perms or "*" in session_perms:
                     yield emit_activity(
                         "session_allowed",
                         "shield",
@@ -1235,6 +1257,7 @@ async def stream_user_turn(
     incident_number: str | None = None,
     environment: str = "Production",
     attachment_ids: list[int] | None = None,
+    reasoning_effort: str | None = None,
 ) -> AsyncIterator[str]:
     team = session.get(Team, conversation.team_id) if conversation.team_id else None
     app = session.get(TeamApplication, conversation.team_app_id) if conversation.team_app_id else None
@@ -1336,6 +1359,7 @@ async def stream_user_turn(
         agent_slug,
         incident_number,
         initial_activities=initial_activities,
+        reasoning_effort=reasoning_effort,
     ):
         yield chunk
 
@@ -1350,6 +1374,9 @@ async def stream_action_decision(
     model_ref: str | None = None,
     mode: str = "Agent",
     agent_slug: str = "prime",
+    reasoning_effort: str | None = None,
+    approve_all_pending: bool = False,
+    reject_all_pending: bool = False,
 ) -> AsyncIterator[str]:
     conversation = session.get(Conversation, action.conversation_id)
     if not conversation:
@@ -1374,109 +1401,147 @@ async def stream_action_decision(
         conversation_id=conversation.id,
         is_first_comer=first_comer,
     )
-    spec = TOOL_BY_NAME.get(action.tool)
-    source = spec.source if spec else "ServiceNow"
-    owner_agent = _owner_agent_for_tool(action.tool, "Prime")
 
     artifacts: list[dict[str, Any]] = []
     trace: list[dict[str, Any]] = []
     activities: list[dict[str, Any]] = []
 
+    # Collect target action(s) — single action by default, or all pending actions in the conversation
+    # when triggered from the sticky Quick Approval Bar ("Approve All for Session" / batch Deny).
+    target_actions: list[PendingAction] = [action]
+    if (approved and decision == "allow_session" and approve_all_pending) or (
+        (not approved or decision == "reject") and reject_all_pending
+    ):
+        other_pending = session.exec(
+            select(PendingAction)
+            .where(
+                PendingAction.conversation_id == conversation.id,
+                PendingAction.status == "pending",
+                PendingAction.id != action.id,
+            )
+            .order_by(col(PendingAction.id))
+        ).all()
+        target_actions.extend(other_pending)
+
     if approved and decision != "reject":
-        # Persist "Allow for Session" permission for this tool on the conversation
+        # Persist "Allow for Session" permission on the conversation
         if decision == "allow_session":
             perms = list(conversation.session_permissions or [])
-            if action.tool not in perms:
-                perms.append(action.tool)
+            added_tools: list[str] = []
+            for act_item_row in target_actions:
+                if act_item_row.tool not in perms:
+                    perms.append(act_item_row.tool)
+                    added_tools.append(act_item_row.tool)
+            if approve_all_pending and "*" not in perms:
+                perms.append("*")
+            if added_tools or approve_all_pending:
                 conversation.session_permissions = perms
                 session.add(conversation)
                 session.commit()
+            owner_first = _owner_agent_for_tool(action.tool, "Prime")
             act_item = {
                 "id": f"act_{uuid.uuid4().hex[:8]}",
                 "kind": "session_allowed",
                 "icon": "shield",
-                "agent": owner_agent,
-                "label": f"Granted session permission for {action.tool}",
-                "detail": "Non-destructive calls to this tool will auto-run for this session.",
+                "agent": owner_first,
+                "label": (
+                    "Approved all non-destructive actions for this session"
+                    if approve_all_pending
+                    else f"Granted session permission for {action.tool}"
+                ),
+                "detail": (
+                    "All non-destructive write & sandbox actions will auto-run for this conversation (destructive commands remain blocked)."
+                    if approve_all_pending
+                    else "Non-destructive calls to this tool will auto-run for this session."
+                ),
                 "status": "done",
             }
             activities.append(act_item)
             yield sse("activity", {"activity": act_item})
 
-        yield sse("tool_start", {"id": action.tool_call_id, "tool": action.tool, "source": source, "agent": owner_agent, "arguments": action.arguments})
-        result, artifact = await execute_tool(session, ctx, action.tool, action.arguments)
-        failed = "error" in result
-        action.status = "failed" if failed else "approved"
-        action.result = result
-        action.decided_by = user.id
-        action.decided_at = utcnow()
-        session.add(action)
-        record_audit(session, user.id, "action.approved", action.tool, {
-            "action_id": action.id,
-            "decision": decision,
-            "arguments": action.arguments,
-            "failed": failed,
-            "comment": comment,
-        })
-        session.add(Message(
-            conversation_id=conversation.id,
-            role="tool",
-            tool_call_id=action.tool_call_id,
-            name=action.tool,
-            content=json.dumps(result, default=str),
-            meta={"artifact": artifact, "approved_by": user.name, "decision": decision} if artifact else {"approved_by": user.name, "decision": decision},
-        ))
-        session.commit()
-        if artifact:
-            artifacts.append(artifact)
-        trace.append({
-            "id": action.tool_call_id,
-            "tool": action.tool,
-            "source": source,
-            "agent": owner_agent,
-            "kind": "write",
-            "status": "error" if failed else "approved",
-            "summary": action.summary,
-        })
-        yield sse("action_resolved", {
-            "action_id": action.id,
-            "status": action.status,
-            "decision": decision,
-            "session_permissions": list(conversation.session_permissions or []),
-            "result": result,
-            "artifact": artifact,
-        })
+        for act_row in target_actions:
+            spec = TOOL_BY_NAME.get(act_row.tool)
+            source = spec.source if spec else "ServiceNow"
+            owner_agent = _owner_agent_for_tool(act_row.tool, "Prime")
+            yield sse("tool_start", {"id": act_row.tool_call_id, "tool": act_row.tool, "source": source, "agent": owner_agent, "arguments": act_row.arguments})
+            result, artifact = await execute_tool(session, ctx, act_row.tool, act_row.arguments)
+            failed = "error" in result
+            act_row.status = "failed" if failed else "approved"
+            act_row.result = result
+            act_row.decided_by = user.id
+            act_row.decided_at = utcnow()
+            session.add(act_row)
+            record_audit(session, user.id, "action.approved", act_row.tool, {
+                "action_id": act_row.id,
+                "decision": decision,
+                "approve_all_pending": approve_all_pending,
+                "arguments": act_row.arguments,
+                "failed": failed,
+                "comment": comment,
+            })
+            session.add(Message(
+                conversation_id=conversation.id,
+                role="tool",
+                tool_call_id=act_row.tool_call_id,
+                name=act_row.tool,
+                content=json.dumps(result, default=str),
+                meta={"artifact": artifact, "approved_by": user.name, "decision": decision} if artifact else {"approved_by": user.name, "decision": decision},
+            ))
+            session.commit()
+            if artifact:
+                artifacts.append(artifact)
+            trace.append({
+                "id": act_row.tool_call_id,
+                "tool": act_row.tool,
+                "source": source,
+                "agent": owner_agent,
+                "kind": "write",
+                "status": "error" if failed else "approved",
+                "summary": act_row.summary,
+            })
+            yield sse("action_resolved", {
+                "action_id": act_row.id,
+                "status": act_row.status,
+                "decision": decision,
+                "session_permissions": list(conversation.session_permissions or []),
+                "result": result,
+                "artifact": artifact,
+            })
     else:
-        action.status = "rejected"
-        action.result = {"rejected": True, "reason": comment or "Rejected by user."}
-        action.decided_by = user.id
-        action.decided_at = utcnow()
-        session.add(action)
-        record_audit(session, user.id, "action.rejected", action.tool, {"action_id": action.id, "comment": comment})
-        session.add(Message(
-            conversation_id=conversation.id,
-            role="tool",
-            tool_call_id=action.tool_call_id,
-            name=action.tool,
-            content=json.dumps({"status": "rejected_by_user", "reason": comment or "User declined this action."}),
-        ))
-        session.commit()
-        trace.append({
-            "id": action.tool_call_id,
-            "tool": action.tool,
-            "source": source,
-            "agent": owner_agent,
-            "kind": "write",
-            "status": "rejected",
-            "summary": action.summary,
-        })
-        yield sse("action_resolved", {
-            "action_id": action.id,
-            "status": "rejected",
-            "decision": "reject",
-            "result": action.result,
-            "artifact": None,
-        })
+        for act_row in target_actions:
+            spec = TOOL_BY_NAME.get(act_row.tool)
+            source = spec.source if spec else "ServiceNow"
+            owner_agent = _owner_agent_for_tool(act_row.tool, "Prime")
+            act_row.status = "rejected"
+            act_row.result = {"rejected": True, "reason": comment or "Denied by user."}
+            act_row.decided_by = user.id
+            act_row.decided_at = utcnow()
+            session.add(act_row)
+            record_audit(session, user.id, "action.rejected", act_row.tool, {"action_id": act_row.id, "comment": comment})
+            session.add(Message(
+                conversation_id=conversation.id,
+                role="tool",
+                tool_call_id=act_row.tool_call_id,
+                name=act_row.tool,
+                content=json.dumps({"status": "rejected_by_user", "reason": comment or "User declined this action."}),
+            ))
+            session.commit()
+            trace.append({
+                "id": act_row.tool_call_id,
+                "tool": act_row.tool,
+                "source": source,
+                "agent": owner_agent,
+                "kind": "write",
+                "status": "rejected",
+                "summary": act_row.summary,
+            })
+            yield sse("action_resolved", {
+                "action_id": act_row.id,
+                "status": "rejected",
+                "decision": "reject",
+                "result": act_row.result,
+                "artifact": None,
+            })
 
     # Wait if other pending actions from the same batch are still undecided
     remaining = session.exec(
@@ -1508,5 +1573,6 @@ async def stream_action_decision(
         initial_artifacts=artifacts,
         initial_trace=trace,
         initial_activities=activities,
+        reasoning_effort=reasoning_effort,
     ):
         yield chunk

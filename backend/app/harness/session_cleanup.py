@@ -1,19 +1,25 @@
-"""Scheduled automatic cleanup of temporary per-user session folders (default TTL: 48 hours / 2 days)."""
+"""Scheduled automatic cleanup of temporary session folders (48h TTL) and visual-check screenshots (24h / 1-day TTL)."""
 
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import logging
 import shutil
 import time
 from pathlib import Path
 from typing import Any
 
+from sqlmodel import Session, select
+
 from ..config import get_settings
-from ..models import iso_utc, utcnow
+from .. import db as db_mod
+from ..models import SessionFile, iso_utc, utcnow
 from .file_store import _CONV_FOLDER_CACHE, get_workspace_root
 
 logger = logging.getLogger(__name__)
+
+VISUAL_CHECK_TTL_HOURS = 24.0
 
 _LAST_CLEANUP_STATS: dict[str, Any] = {
     "last_run_at": None,
@@ -21,6 +27,10 @@ _LAST_CLEANUP_STATS: dict[str, Any] = {
     "kept_count": 0,
     "freed_bytes": 0,
     "removed_folders": [],
+    "visual_check_ttl_hours": VISUAL_CHECK_TTL_HOURS,
+    "visual_checks_removed_files": 0,
+    "visual_checks_removed_rows": 0,
+    "visual_checks_freed_bytes": 0,
 }
 
 
@@ -109,6 +119,106 @@ def cleanup_expired_session_folders(
     return stats
 
 
+def _is_visual_check_file(name: str) -> bool:
+    low = (name or "").lower()
+    return low.startswith("browser_step_") and low.endswith(".png")
+
+
+def cleanup_expired_visual_checks(
+    *,
+    ttl_hours: float = VISUAL_CHECK_TTL_HOURS,
+    root: Path | None = None,
+    dry_run: bool = False,
+    purge_db: bool = True,
+) -> dict[str, Any]:
+    """Delete automated visual-check screenshots (`browser_step_*.png`) older than 1 day (24h)."""
+    effective_ttl = float(ttl_hours)
+    cutoff_epoch = time.time() - (effective_ttl * 3600.0)
+    cutoff_dt = utcnow() - timedelta(hours=effective_ttl)
+    ws_root = (root or get_workspace_root()).resolve()
+
+    removed_files = 0
+    kept_files = 0
+    freed_bytes = 0
+    removed_rows = 0
+
+    if ws_root.exists():
+        for folder in sorted(ws_root.iterdir()):
+            if not _is_session_folder(folder):
+                continue
+            try:
+                for p in folder.iterdir():
+                    if not p.is_file() or not _is_visual_check_file(p.name):
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime < cutoff_epoch:
+                        removed_files += 1
+                        freed_bytes += st.st_size
+                        if not dry_run:
+                            try:
+                                p.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
+                        kept_files += 1
+            except OSError:
+                continue
+
+    if purge_db:
+        try:
+            with Session(db_mod.engine) as s:
+                rows = s.exec(
+                    select(SessionFile).where(
+                        SessionFile.source == "browser",
+                    )
+                ).all()
+                for row in rows:
+                    if not _is_visual_check_file(row.filename):
+                        continue
+                    created = row.created_at
+                    if created is not None:
+                        created_cmp = created if created.tzinfo else created.replace(tzinfo=cutoff_dt.tzinfo)
+                        is_expired = created_cmp < cutoff_dt
+                    else:
+                        is_expired = False
+                    if is_expired:
+                        removed_rows += 1
+                        if not dry_run:
+                            s.delete(row)
+                if not dry_run and removed_rows > 0:
+                    s.commit()
+        except Exception:
+            logger.exception("Failed purging expired visual-check SessionFile rows")
+
+    stats = {
+        "ttl_hours": effective_ttl,
+        "dry_run": dry_run,
+        "removed_files": removed_files,
+        "kept_files": kept_files,
+        "removed_rows": removed_rows,
+        "freed_bytes": freed_bytes,
+    }
+    if not dry_run:
+        _LAST_CLEANUP_STATS.update({
+            "visual_check_ttl_hours": effective_ttl,
+            "visual_checks_removed_files": removed_files,
+            "visual_checks_removed_rows": removed_rows,
+            "visual_checks_freed_bytes": freed_bytes,
+        })
+        if removed_files or removed_rows:
+            logger.info(
+                "Visual-check cleanup removed %d expired PNG file(s) and %d DB row(s) (>%.1fh old), freed %d bytes.",
+                removed_files,
+                removed_rows,
+                effective_ttl,
+                freed_bytes,
+            )
+    return stats
+
+
 def get_session_cleanup_status(root: Path | None = None) -> dict[str, Any]:
     settings = get_settings()
     ws_root = (root or get_workspace_root()).resolve()
@@ -130,11 +240,12 @@ def get_session_cleanup_status(root: Path | None = None) -> dict[str, Any]:
 
 
 async def session_cleanup_loop() -> None:
-    """Periodic background task that purges expired temporary session folders every 2 days (checked every 6h)."""
+    """Periodic background task purging expired visual-check PNGs (>24h) and session folders (>48h)."""
     settings = get_settings()
     interval_sec = max(300.0, float(settings.session_cleanup_interval_hours) * 3600.0)
     while True:
         try:
+            cleanup_expired_visual_checks()
             cleanup_expired_session_folders()
         except Exception:
             logger.exception("Error during scheduled session workspace cleanup")

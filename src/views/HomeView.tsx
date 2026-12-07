@@ -3,6 +3,7 @@ import useSWR, { useSWRConfig } from "swr";
 import { apiGet, apiRequest, apiUploadForm, formatRelativeTime, streamSSE } from "../api";
 import type {
   AgentActivityItem,
+  AppPulseItem,
   ApprovalDecision,
   Artifact,
   BrowserFrameData,
@@ -16,6 +17,7 @@ import type {
   MetricSeries,
   ModelOption,
   PendingAction,
+  ReasoningEffort,
   SessionFile,
   SqlResultData,
   Team,
@@ -30,7 +32,7 @@ import { HtmlPreviewPane } from "../components/HtmlPreviewPane";
 import { Icon } from "../components/Icons";
 import { Modal } from "../components/Modal";
 import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
-import { setMascotWorking } from "../lib/mascotBus";
+import { emitMascotStatus, setMascotWorking } from "../lib/mascotBus";
 
 const SAMPLE_SLA_CSV = `Quarter,Region,Service,Availability_Pct,MTTR_Mins,Incidents_P1,Incidents_P2,SLA_Target_Pct,CSAT_Score
 Q1 2026,North America,Order Portal,99.94,18,1,5,99.90,4.7
@@ -403,7 +405,7 @@ function PrimeTurnCard({
               <span>Session auto-allow active:</span>
               {sessionPermissions.map((perm) => (
                 <span key={perm} className="pill pill-success mono" style={{ fontSize: 10.5, padding: "2px 8px" }}>
-                  {perm}
+                  {perm === "*" ? "All non-destructive tools" : perm}
                 </span>
               ))}
             </div>
@@ -503,11 +505,14 @@ export function HomeView({
   model,
   models,
   onModel,
+  effort,
+  onEffort,
   mode,
   onMode,
   onConfigureApp,
   onOpenWorkspace,
   onOpenTeamOnboarding,
+  onOpenAppOnboarding,
 }: {
   user: User;
   selectedTeam: Team | null;
@@ -519,16 +524,20 @@ export function HomeView({
   model: string;
   models: ModelOption[];
   onModel: (ref: string) => void;
+  effort: ReasoningEffort;
+  onEffort: (next: ReasoningEffort) => void;
   mode: CopilotMode;
   onMode: (m: CopilotMode) => void;
   onConfigureApp: (app: TeamApp) => void;
   onOpenWorkspace: (app: TeamApp) => void;
   onOpenTeamOnboarding?: () => void;
+  onOpenAppOnboarding?: () => void;
 }) {
   const [prompt, setPrompt] = useState("");
   const [activeConvId, setActiveConvId] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(true);
+  const [showAllApps, setShowAllApps] = useState(false);
   const [activeHtmlFileId, setActiveHtmlFileId] = useState<number | null>(null);
   const [previewRevision, setPreviewRevision] = useState(0);
   const splitSidebar = useResizableSidebar({
@@ -543,6 +552,11 @@ export function HomeView({
   const isFirstComer = user.has_approved_team === false && !user.is_admin;
   void onOpenTeamOnboarding;
   const { data: featureFlags } = useSWR<FeatureFlagItem[]>("/api/features", apiGet);
+  const { data: appPulse } = useSWR<AppPulseItem[]>(
+    !isFirstComer ? "/api/my-apps/pulse" : null,
+    apiGet,
+    { refreshInterval: 60000, revalidateOnFocus: true },
+  );
   const dashboardStudioEnabled =
     (featureFlags?.find((f) => f.key === "first_comer_dashboard_studio")?.enabled ?? true) || !isFirstComer;
   const codeSandboxEnabled =
@@ -565,6 +579,7 @@ export function HomeView({
   const abortRef = useRef<AbortController | null>(null);
   const composerShellRef = useRef<HTMLDivElement>(null);
   const composerRectRef = useRef<DOMRect | undefined>(undefined);
+  const quickUploadRef = useRef<HTMLInputElement>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
 
   const { mutate: mutateGlobal } = useSWRConfig();
@@ -682,7 +697,12 @@ export function HomeView({
         if (art.kind === "html_preview" && art.data) {
           const sf = (art.data as { file?: SessionFile }).file;
           if (sf?.id) {
-            setActiveHtmlFileId(sf.id);
+            const isScratch = /(?:^|\/)(?:renderer-check|check-|test-|debug-|tmp-)|(?:-check|-test|-debug|-tmp)\.html?$/i.test(
+              sf.filename || "",
+            );
+            if (!isScratch) {
+              setActiveHtmlFileId(sf.id);
+            }
             setSplitOpen(true);
           }
           setPreviewRevision((r) => r + 1);
@@ -709,17 +729,39 @@ export function HomeView({
       }
     } else if (event === "approval_required" && data.action) {
       setLiveActions((prev) => [...prev, data.action as PendingAction]);
+      emitMascotStatus("Please Approve", "approval", 8000, { suppressNextComplete: true });
     } else if (event === "action_resolved") {
       const actionId = Number(data.action_id);
       const status = data.status as PendingAction["status"];
-      setLiveActions((prev) => prev.map((a) => (a.id === actionId ? { ...a, status } : a)));
+      setLiveActions((prev) => {
+        const exists = prev.some((a) => a.id === actionId);
+        if (exists) return prev.map((a) => (a.id === actionId ? { ...a, status } : a));
+        return [
+          ...prev,
+          {
+            id: actionId,
+            conversation_id: activeConvId ?? 0,
+            message_id: 0,
+            tool: "",
+            arguments: {},
+            summary: "",
+            status,
+            created_at: "",
+          },
+        ];
+      });
       if (data.artifact) {
         const art = data.artifact as Artifact;
         setLiveArtifacts((prev) => [...prev, art]);
         if (art.kind === "html_preview" && art.data) {
           const sf = (art.data as { file?: SessionFile }).file;
           if (sf?.id) {
-            setActiveHtmlFileId(sf.id);
+            const isScratch = /(?:^|\/)(?:renderer-check|check-|test-|debug-|tmp-)|(?:-check|-test|-debug|-tmp)\.html?$/i.test(
+              sf.filename || "",
+            );
+            if (!isScratch) {
+              setActiveHtmlFileId(sf.id);
+            }
             setSplitOpen(true);
           }
           setPreviewRevision((r) => r + 1);
@@ -746,6 +788,7 @@ export function HomeView({
       }
     } else if (event === "error") {
       setStreamError(String(data.message ?? "Prime encountered an error"));
+      emitMascotStatus("Hit a snag — check details", "error", 8000, { suppressNextComplete: true });
     }
   }
 
@@ -786,6 +829,7 @@ export function HomeView({
           prompt: effectiveText,
           mode,
           model,
+          reasoning_effort: effort === "auto" ? null : effort,
           agent_slug: "prime",
           environment: "Production",
           attachment_ids: attachmentIds,
@@ -813,9 +857,19 @@ export function HomeView({
     }
   }
 
-  async function decideAction(actionId: number, decision: ApprovalDecision, comment: string) {
+  async function decideAction(
+    actionId: number,
+    decision: ApprovalDecision,
+    comment: string,
+    options?: { approveAllPending?: boolean; rejectAllPending?: boolean },
+  ) {
     if (streaming) return;
     const approved = decision !== "reject";
+    emitMascotStatus(
+      approved ? "Approved — working on it!" : "Action denied",
+      approved ? "working" : "info",
+      8000,
+    );
     setStreaming(true);
     setStreamError(null);
     setStreamText("");
@@ -829,7 +883,17 @@ export function HomeView({
     try {
       await streamSSE(
         `/api/actions/${actionId}/decide`,
-        { approved, decision, comment, model, mode, agent_slug: "prime" },
+        {
+          approved,
+          decision,
+          comment,
+          model,
+          reasoning_effort: effort === "auto" ? null : effort,
+          mode,
+          agent_slug: "prime",
+          approve_all_pending: Boolean(options?.approveAllPending),
+          reject_all_pending: Boolean(options?.rejectAllPending),
+        },
         handleSSEEvent,
         controller.signal,
       );
@@ -845,6 +909,7 @@ export function HomeView({
       setLiveTools([]);
       setLiveActivities([]);
       setLiveArtifacts([]);
+      setLiveActions([]);
       abortRef.current = null;
     }
   }
@@ -885,6 +950,27 @@ export function HomeView({
 
   const sessionPermissions =
     liveSessionPerms.length > 0 ? liveSessionPerms : (detail?.conversation.session_permissions ?? []);
+  const pendingApprovalActions = useMemo(() => {
+    const byId = new Map<number, PendingAction>();
+    for (const a of detail?.actions ?? []) byId.set(a.id, a);
+    for (const a of liveActions) {
+      const existing = byId.get(a.id);
+      byId.set(a.id, existing ? { ...existing, ...a } : a);
+    }
+    return Array.from(byId.values()).filter((a) => a.status === "pending");
+  }, [detail?.actions, liveActions]);
+
+  const contextUsedTokens = useMemo(() => {
+    const msgs = detail?.messages ?? [];
+    if (msgs.length === 0 && !streamText && !livePrompt) return 0;
+    let charCount = 4800; // base system prompt + active tool schemas
+    for (const m of msgs) {
+      charCount += (m.content?.length ?? 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
+    }
+    if (livePrompt) charCount += livePrompt.length;
+    if (streamText) charCount += streamText.length;
+    return Math.ceil(charCount / 4);
+  }, [detail?.messages, livePrompt, streamText]);
   const showLiveTurn = Boolean(streaming || livePrompt || streamText || liveActions.length > 0 || streamError);
   const lastStoredPrompt = pairs[pairs.length - 1]?.userMsg.content;
   const liveIsFollowUp = showLiveTurn && livePrompt && livePrompt !== lastStoredPrompt;
@@ -944,6 +1030,58 @@ export function HomeView({
 
   const showSplitStudio = Boolean(isChatOpen && splitOpen && sessionHtmlFiles.length > 0);
 
+  function openSavedConversation(id: number) {
+    abortRef.current?.abort();
+    setStreaming(false);
+    setLivePrompt(null);
+    setStreamText("");
+    setLiveActivities([]);
+    setLiveTodo(null);
+    setLiveArtifacts([]);
+    setLiveActions([]);
+    setStreamError(null);
+    setActiveHtmlFileId(null);
+    setSplitOpen(true);
+    setActiveConvId(id);
+  }
+
+  function handleQuickFileUpload(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const picked = Array.from(files).slice(0, 4);
+    const primary = picked[0];
+    const lower = primary.name.toLowerCase();
+    onMode("Agent");
+    if (lower.endsWith(".pdf")) {
+      void sendHomePrompt(
+        `Build an animated interactive infographic dashboard (\`dashboard.html\`) from \`${primary.name}\` using \`generate_html_dashboard\` with \`style='infographic'\` and key highlights, then visually verify it.`,
+        picked,
+      );
+    } else if (/\.(csv|xlsx|xlsm|xls|json)$/i.test(lower)) {
+      void sendHomePrompt(
+        `Build an animated interactive HTML dashboard (\`dashboard.html\`) from \`${primary.name}\` using \`generate_html_dashboard\` with charts, filters, and key insights, then visually verify it.`,
+        picked,
+      );
+    } else {
+      void sendHomePrompt(
+        `Analyze \`${primary.name}\` and provide a structured executive summary of the key findings.`,
+        picked,
+      );
+    }
+    if (quickUploadRef.current) quickUploadRef.current.value = "";
+  }
+
+  function focusComposerWith(prefill: string) {
+    onMode("Agent");
+    setPrompt(prefill);
+    window.setTimeout(() => {
+      const ta = composerShellRef.current?.querySelector<HTMLTextAreaElement>("textarea");
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+    }, 30);
+  }
+
   function launchSampleSlaDashboard() {
     const sampleFile = new File([SAMPLE_SLA_CSV], "sample-quarterly-sla-metrics.csv", { type: "text/csv" });
     onMode("Agent");
@@ -952,6 +1090,38 @@ export function HomeView({
       [sampleFile],
     );
   }
+
+  const hourNow = new Date().getHours();
+  const timeGreeting = hourNow < 12 ? "Good morning" : hourNow < 18 ? "Good afternoon" : "Good evening";
+  const firstName = user.name.split(" ")[0] || "there";
+
+  const pulseItems = appPulse ?? [];
+  const visiblePulseApps = showAllApps ? pulseItems : pulseItems.slice(0, 4);
+  const multiTeamPulse = useMemo(() => new Set(pulseItems.map((p) => p.team_id)).size > 1, [pulseItems]);
+  const totalOpenProblems = pulseItems.reduce((acc, p) => acc + p.open_problems, 0);
+  const totalCriticalIncidents = pulseItems.reduce((acc, p) => acc + p.critical_incidents, 0);
+  const totalOpenIncidents = pulseItems.reduce((acc, p) => acc + p.open_incidents, 0);
+  const primaryAlertApp = useMemo(
+    () =>
+      [...pulseItems]
+        .filter((p) => p.configured && p.approval_status === "approved")
+        .sort(
+          (a, b) =>
+            b.critical_incidents * 10 + b.open_problems * 5 + b.open_incidents -
+            (a.critical_incidents * 10 + a.open_problems * 5 + a.open_incidents),
+        )[0] ?? null,
+    [pulseItems],
+  );
+
+  // Top 3 conversations for "Jump back in" (pinned first, then most recently updated)
+  const resumeConvs = useMemo(() => {
+    const list = [...(homeConversations ?? [])];
+    list.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+    });
+    return list.slice(0, 3);
+  }, [homeConversations]);
 
   const composerNode = (
     <div ref={composerShellRef} className={`home-composer-shell${isChatOpen ? " is-docked" : ""}`}>
@@ -963,17 +1133,22 @@ export function HomeView({
         streaming={streaming}
         lockAgent="prime"
         compact={showSplitStudio}
-        onOpenHistory={() => setHistoryOpen(true)}
+        onOpenHistory={isChatOpen ? undefined : () => setHistoryOpen(true)}
         historyCount={homeConversations?.length ?? 0}
         model={model}
         models={models}
         onModel={onModel}
+        effort={effort}
+        onEffort={onEffort}
         mode={mode}
         onMode={onMode}
+        pendingActions={pendingApprovalActions}
+        onDecideAction={decideAction}
+        contextUsedTokens={contextUsedTokens}
         placeholder={
           isFirstComer
-            ? "Ask how Optimus works, request to join a team, or attach CSV / Excel (.xlsx) / PDF for an interactive HTML dashboard…"
-            : "Ask Prime, paste a screenshot (Cmd/Ctrl+V), or attach CSV / Excel (.xlsx) / PDF…"
+            ? "Ask how Optimus works, request a team, or drop a CSV / Excel / PDF file…"
+            : "Ask Prime anything, paste a screenshot, or drop a CSV / Excel / PDF file…"
         }
       />
     </div>
@@ -1020,123 +1195,182 @@ export function HomeView({
             </div>
           ) : null}
 
-          {/* Centered Prime Command Hero & Prime-Only Composer */}
+          {/* Hidden quick-upload input triggered by "Upload CSV / PDF" chip */}
+          <input
+            ref={quickUploadRef}
+            type="file"
+            accept=".csv,.xlsx,.xlsm,.xls,.pdf,.json,.png,.jpg,.jpeg,.webp,.sql,.txt,.md"
+            multiple
+            style={{ display: "none" }}
+            aria-label="Upload data file to build dashboard"
+            onChange={(e) => handleQuickFileUpload(e.target.files)}
+          />
+
+          {/* Centered Prime Command Hero & Action Chips */}
           <section className="home-hero home-hero-enter">
-            <div className="eyebrow">
-              <span className="eyebrow-dot" />{" "}
-              {isFirstComer ? "PFIZER DIGITAL · DAY-0 SANDBOX & ONBOARDING" : "PFIZER DIGITAL · PRIME ORCHESTRATOR"}
+            <div className="home-greeting-line">
+              <span>
+                {timeGreeting}, <strong>{firstName}</strong>
+              </span>
+              {!isFirstComer && pulseItems.length > 0 ? (
+                totalCriticalIncidents > 0 || totalOpenProblems > 0 ? (
+                  <button
+                    type="button"
+                    className="home-status-pill is-alert"
+                    onClick={() => primaryAlertApp && onOpenWorkspace(primaryAlertApp.app)}
+                    title={primaryAlertApp ? `Open ${primaryAlertApp.name} Command Center` : undefined}
+                  >
+                    <span className="home-status-dot" />
+                    {totalOpenProblems > 0
+                      ? `${totalOpenProblems} active alert${totalOpenProblems === 1 ? "" : "s"}`
+                      : `${totalCriticalIncidents} priority incident${totalCriticalIncidents === 1 ? "" : "s"}`}
+                    {totalOpenIncidents > 0 ? ` · ${totalOpenIncidents} open` : ""}
+                  </button>
+                ) : (
+                  <span className="home-status-pill is-healthy">
+                    <span className="home-status-dot" />
+                    {pulseItems.length} app{pulseItems.length === 1 ? "" : "s"} healthy
+                  </span>
+                )
+              ) : null}
             </div>
+
             <h1>
               {isFirstComer ? (
                 <>
-                  Welcome to <em>Optimus</em>, {user.name.split(" ")[0]}
+                  Welcome to <em>Optimus</em>, {firstName}
                 </>
               ) : (
                 <>
-                  How <em>Prime</em> can help you today?
+                  How can <em>Prime</em> help you today?
                 </>
               )}
             </h1>
-            <p>
-              {isFirstComer
-                ? "Create or join a support team to unlock Command Center, ask Prime how Optimus works, or upload a CSV, Excel (.xlsx), or PDF to generate a verified animated HTML dashboard."
-                : `Welcome, ${user.name.split(" ")[0]}. Chat directly with Prime right here, upload CSV/XLSX/PDF for interactive HTML dashboards, or hover an onboarded app on the left dock.`}
-            </p>
 
             {composerNode}
 
             {isFirstComer ? (
-              <div className="starter-chips">
+              <div className="starter-chips home-quick-chips" role="group" aria-label="Quick actions">
+                {dashboardStudioEnabled ? (
+                  <button
+                    type="button"
+                    className="starter-chip is-icon is-cobalt"
+                    onClick={() => quickUploadRef.current?.click()}
+                  >
+                    <Icon name="paperclip" size={13} /> Upload CSV / Excel / PDF
+                  </button>
+                ) : null}
+                {dashboardStudioEnabled ? (
+                  <button
+                    type="button"
+                    className="starter-chip is-icon is-teal"
+                    onClick={launchSampleSlaDashboard}
+                  >
+                    <Icon name="layout" size={13} /> Try sample dashboard
+                  </button>
+                ) : null}
                 <button
                   type="button"
-                  className="starter-chip"
+                  className="starter-chip is-icon"
                   onClick={() =>
                     void sendHomePrompt(
                       "Explain how Optimus works, how to create or join a team, how app onboarding and configuration work, and who to contact for approvals.",
                     )
                   }
                 >
-                  How Optimus works
+                  <Icon name="sparkle" size={13} /> How Optimus works
                 </button>
                 <button
                   type="button"
-                  className="starter-chip"
+                  className="starter-chip is-icon"
                   onClick={() =>
                     void sendHomePrompt("Show me the Pfizer support teams available to join and help me submit a join request.")
                   }
                 >
-                  Join a team via chat
+                  <Icon name="team" size={13} /> Join a team
                 </button>
-                {dashboardStudioEnabled ? (
-                  <button
-                    type="button"
-                    className="starter-chip"
-                    onClick={launchSampleSlaDashboard}
-                  >
-                    Try Sample SLA Dashboard
-                  </button>
-                ) : null}
                 {codeSandboxEnabled ? (
                   <button
                     type="button"
-                    className="starter-chip"
+                    className="starter-chip is-icon"
                     onClick={() =>
                       void sendHomePrompt(
                         "What safe Python data analysis and report generation can I run inside my isolated session sandbox?",
                       )
                     }
                   >
-                    Safe Python data sandbox
+                    <Icon name="code" size={13} /> Python sandbox
                   </button>
                 ) : null}
               </div>
             ) : (
-              <div className="starter-chips">
+              <div className="starter-chips home-quick-chips" role="group" aria-label="Quick actions">
                 <button
                   type="button"
-                  className="starter-chip"
-                  onClick={() => void sendHomePrompt("What is Pfizer's standard P1 incident triage workflow and SLA cadence?")}
+                  className="starter-chip is-icon is-cobalt"
+                  onClick={() => quickUploadRef.current?.click()}
                 >
-                  P1 incident triage SOP
+                  <Icon name="paperclip" size={13} /> Upload CSV / PDF
                 </button>
                 <button
                   type="button"
-                  className="starter-chip"
+                  className="starter-chip is-icon is-teal"
                   onClick={launchSampleSlaDashboard}
                 >
-                  Try Sample HTML Dashboard
+                  <Icon name="layout" size={13} /> Try sample dashboard
                 </button>
                 <button
                   type="button"
-                  className="starter-chip"
-                  onClick={() => void sendHomePrompt("Compare Top-N window functions in MSSQL (T-SQL), Oracle, and PostgreSQL with clean SQL examples.")}
+                  className="starter-chip is-icon"
+                  onClick={() => {
+                    onMode("Agent");
+                    void sendHomePrompt(
+                      "Create an interactive 16:9 animated HTML presentation (`presentation.html`) summarizing a quarterly application reliability & SLA review with KPI metrics, root-cause highlights, and action plan.",
+                    );
+                  }}
                 >
-                  Multi-dialect SQL patterns
+                  <Icon name="layers" size={13} /> Build slide deck
                 </button>
                 <button
                   type="button"
-                  className="starter-chip"
-                  onClick={() => void sendHomePrompt("List all available standard Skill Packages and summarize what each covers.")}
+                  className="starter-chip is-icon"
+                  onClick={() => focusComposerWith("Browse https://")}
                 >
-                  Available Skill Packages
+                  <Icon name="globe" size={13} /> Research a website
+                </button>
+                <button
+                  type="button"
+                  className="starter-chip is-icon"
+                  onClick={() =>
+                    void sendHomePrompt(
+                      "Compare Top-N window functions in MSSQL (T-SQL), Oracle, and PostgreSQL with clean copyable SQL examples.",
+                    )
+                  }
+                >
+                  <Icon name="database" size={13} /> SQL / DQL helper
+                </button>
+                <button
+                  type="button"
+                  className="starter-chip is-icon"
+                  onClick={() => {
+                    if (primaryAlertApp && primaryAlertApp.open_incidents > 0) {
+                      onOpenWorkspace(primaryAlertApp.app);
+                    } else {
+                      void sendHomePrompt(
+                        "What is Pfizer's standard P1 incident triage workflow and SLA escalation cadence?",
+                      );
+                    }
+                  }}
+                >
+                  <Icon name="activity" size={13} /> Triage incident
                 </button>
               </div>
             )}
 
-            {selectedApp ? (
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 12,
-                  padding: "7px 14px",
-                  borderRadius: "var(--r-full)",
-                  background: "var(--cream-light)",
-                  border: "1.5px solid var(--cobalt-line-strong)",
-                  marginTop: 4,
-                }}
-              >
-                <span style={{ fontSize: 12.5, color: "var(--cobalt-deep)" }}>
+            {/* Slim fallback pill only if a selectedApp isn't listed inside Your Apps pulse yet */}
+            {selectedApp && !pulseItems.some((p) => p.app_id === selectedApp.id) ? (
+              <div className="home-selected-fallback">
+                <span>
                   <strong>{selectedApp.name}</strong> ({selectedApp.number}) ·{" "}
                   {selectedApp.approval_status === "pending"
                     ? "Pending Approval"
@@ -1154,7 +1388,7 @@ export function HomeView({
                     className="btn btn-primary btn-sm"
                     onClick={() => onOpenWorkspace(selectedApp)}
                   >
-                    Command Center <Icon name="arrow" size={14} />
+                    Command Center <Icon name="arrow" size={13} />
                   </button>
                 ) : selectedApp.can_configure !== false ? (
                   <button
@@ -1162,16 +1396,167 @@ export function HomeView({
                     className="btn btn-primary btn-sm"
                     onClick={() => onConfigureApp(selectedApp)}
                   >
-                    Configure <Icon name="arrow" size={14} />
+                    Configure <Icon name="arrow" size={13} />
                   </button>
-                ) : (
-                  <span className="pill pill-neutral" style={{ fontSize: 11 }}>
-                    Awaiting Lead setup
-                  </span>
-                )}
+                ) : null}
               </div>
             ) : null}
           </section>
+
+          {/* Compact High-Retention Dock: Live App Pulse + Jump Back In */}
+          {(!isFirstComer && pulseItems.length > 0) || resumeConvs.length > 0 ? (
+            <div className="home-retention-dock">
+              {!isFirstComer && pulseItems.length > 0 ? (
+                <section className="home-dock-section" aria-label="Your applications pulse">
+                  <div className="home-dock-head">
+                    <span className="home-dock-label">
+                      Your apps <span className="home-dock-count">{pulseItems.length}</span>
+                    </span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 12 }}>
+                      {pulseItems.length > 4 ? (
+                        <button
+                          type="button"
+                          className="home-dock-link"
+                          onClick={() => setShowAllApps((v) => !v)}
+                        >
+                          {showAllApps ? "Show less" : `Show all (${pulseItems.length})`}
+                        </button>
+                      ) : null}
+                      {onOpenAppOnboarding ? (
+                        <button type="button" className="home-dock-link" onClick={onOpenAppOnboarding}>
+                          <Icon name="plus" size={12} /> Add app
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div
+                    className={`home-app-grid${visiblePulseApps.length === 1 ? " is-single" : visiblePulseApps.length === 3 ? " is-three" : ""}`}
+                  >
+                    {visiblePulseApps.map((item, idx) => {
+                      const isPending = item.approval_status === "pending";
+                      const tone =
+                        item.health === "CRITICAL" || item.critical_incidents > 0
+                          ? "critical"
+                          : item.health === "DEGRADED" || item.open_problems > 0
+                            ? "degraded"
+                            : isPending
+                              ? "pending"
+                              : item.configured
+                                ? "healthy"
+                                : "setup";
+                      const isSelected = selectedApp?.id === item.app_id;
+                      const avatarPalette = ["cobalt", "teal", "indigo", "slate"][idx % 4];
+                      const clickable = !isPending && (item.configured || item.can_configure);
+                      return (
+                        <button
+                          key={item.app_id}
+                          type="button"
+                          className={`home-app-card is-${tone}${isSelected ? " is-selected" : ""}`}
+                          disabled={!clickable}
+                          onClick={() => {
+                            if (item.configured) onOpenWorkspace(item.app);
+                            else if (item.can_configure) onConfigureApp(item.app);
+                          }}
+                        >
+                          <div className="home-app-card-top">
+                            <span className={`home-app-avatar is-${avatarPalette}`}>
+                              {item.initials}
+                              <span className={`home-app-dot is-${tone}`} aria-hidden="true" />
+                            </span>
+
+                            <div className="home-app-meta">
+                              <strong className="home-app-name">{item.name}</strong>
+                              <span className="home-app-sub">
+                                <span className="mono">{item.number}</span>
+                                {multiTeamPulse ? ` · ${item.team_name}` : ""}
+                              </span>
+                            </div>
+
+                            <div className="home-app-signals">
+                              {isPending ? (
+                                <span className="home-sig is-warn">Pending</span>
+                              ) : !item.configured ? (
+                                <span className="home-sig is-muted">Setup</span>
+                              ) : item.open_incidents === 0 && item.open_problems === 0 ? (
+                                <span className="home-sig is-ok">Healthy</span>
+                              ) : (
+                                <>
+                                  {item.open_incidents > 0 ? (
+                                    <span className={`home-sig ${item.critical_incidents > 0 ? "is-crit" : "is-neutral"}`}>
+                                      {item.open_incidents} open
+                                    </span>
+                                  ) : null}
+                                  {item.open_problems > 0 ? (
+                                    <span className="home-sig is-warn">
+                                      {item.open_problems} alert{item.open_problems === 1 ? "" : "s"}
+                                    </span>
+                                  ) : null}
+                                </>
+                              )}
+                              {clickable ? <Icon name="arrow" size={13} className="home-app-arrow" /> : null}
+                            </div>
+                          </div>
+
+                          {item.configured && !isPending && item.top_incident ? (
+                            <div className="home-app-teaser">
+                              <span className="mono home-app-teaser-id">{item.top_incident.number}</span>
+                              <span className="home-app-teaser-text">{item.top_incident.short_description}</span>
+                            </div>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
+
+              {resumeConvs.length > 0 ? (
+                <section className="home-dock-section" aria-label="Jump back in">
+                  <div className="home-dock-head">
+                    <span className="home-dock-label">Jump back in</span>
+                    <button type="button" className="home-dock-link" onClick={() => setHistoryOpen(true)}>
+                      All history ({homeConversations?.length ?? resumeConvs.length}) <Icon name="arrow" size={12} />
+                    </button>
+                  </div>
+
+                  <div className="home-resume-grid">
+                    {resumeConvs.map((conv) => (
+                      <button
+                        key={conv.id}
+                        type="button"
+                        className="home-resume-card"
+                        onClick={() => openSavedConversation(conv.id)}
+                      >
+                        <div className="home-resume-top">
+                          <span
+                            className={`home-resume-icon${conv.has_html ? " is-html" : conv.pinned ? " is-pin" : ""}`}
+                          >
+                            <Icon name={conv.has_html ? "layout" : conv.pinned ? "pin" : "chat"} size={12} />
+                          </span>
+                          <strong className="home-resume-title">{conv.title || "Untitled conversation"}</strong>
+                        </div>
+                        <p className="home-resume-preview">
+                          {conv.preview || "Open to continue where you left off."}
+                        </p>
+                        <div className="home-resume-foot">
+                          <span>{formatRelativeTime(conv.updated_at)}</span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            {conv.has_html ? <span className="home-resume-tag is-html">Interactive</span> : null}
+                            {conv.pending_actions > 0 ? (
+                              <span className="home-resume-tag is-warn">Approval</span>
+                            ) : conv.pinned ? (
+                              <span className="home-resume-tag is-pin">Pinned</span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : (
         /* Active Homepage Chat Stage: Resizable Live Preview Studio (Left Preview · Right Copilot) OR Centered Chat */
@@ -1326,20 +1711,7 @@ export function HomeView({
         <HomeHistoryModal
           conversations={homeConversations ?? []}
           activeConvId={activeConvId}
-          onSelect={(id) => {
-            abortRef.current?.abort();
-            setStreaming(false);
-            setLivePrompt(null);
-            setStreamText("");
-            setLiveActivities([]);
-            setLiveTodo(null);
-            setLiveArtifacts([]);
-            setLiveActions([]);
-            setStreamError(null);
-            setActiveHtmlFileId(null);
-            setSplitOpen(true);
-            setActiveConvId(id);
-          }}
+          onSelect={openSavedConversation}
           onTogglePin={(c) => void togglePinConversation(c)}
           onDelete={(c) => void deleteConversation(c)}
           onNewChat={startNewChat}

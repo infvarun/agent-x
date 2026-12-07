@@ -1,7 +1,9 @@
+import io
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
@@ -40,6 +42,7 @@ class SendMessageRequest(BaseModel):
     incident_number: str | None = None
     environment: str = "Production"
     attachment_ids: list[int] = []
+    reasoning_effort: str | None = None
 
 
 class DecideActionRequest(BaseModel):
@@ -49,6 +52,15 @@ class DecideActionRequest(BaseModel):
     model: str | None = None
     mode: str = "Agent"
     agent_slug: str = "prime"
+    reasoning_effort: str | None = None
+    approve_all_pending: bool = False
+    reject_all_pending: bool = False
+
+
+class TableExportRequest(BaseModel):
+    headers: list[str] = []
+    rows: list[list[str]] = []
+    filename: str = "prime-table-export.xlsx"
 
 
 def _clean_preview(raw: str, limit: int = 160) -> str:
@@ -61,6 +73,8 @@ def _conv_summary(
     pending_count: int = 0,
     preview: str = "",
     message_count: int = 0,
+    file_count: int = 0,
+    has_html: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": c.id,
@@ -73,6 +87,8 @@ def _conv_summary(
         "pending_actions": pending_count,
         "preview": preview,
         "message_count": message_count,
+        "file_count": file_count,
+        "has_html": has_html,
         "created_at": iso_utc(c.created_at),
         "updated_at": iso_utc(c.updated_at),
     }
@@ -152,12 +168,28 @@ def list_conversations(
             elif m.role == "user":
                 last_user[m.conversation_id] = m.content
 
+    # Track attached/generated files & interactive HTML previews for Home resume cards
+    sfiles = session.exec(
+        select(SessionFile).where(col(SessionFile.conversation_id).in_(conv_ids))
+    ).all()
+    file_counts: dict[int, int] = {}
+    has_html_map: dict[int, bool] = {}
+    for sf in sfiles:
+        fname = (sf.filename or "").lower()
+        if fname.startswith("browser_step_") or fname in ("operations-summary.md",):
+            continue
+        file_counts[sf.conversation_id] = file_counts.get(sf.conversation_id, 0) + 1
+        if fname.endswith((".html", ".htm")):
+            has_html_map[sf.conversation_id] = True
+
     return [
         _conv_summary(
             c,
             counts.get(c.id, 0),
             preview=_clean_preview(last_assistant.get(c.id) or last_user.get(c.id) or ""),
             message_count=msg_counts.get(c.id, 0),
+            file_count=file_counts.get(c.id, 0),
+            has_html=has_html_map.get(c.id, False),
         )
         for c in convs
     ]
@@ -378,6 +410,7 @@ async def send_message(
                 incident_number=body.incident_number,
                 environment=body.environment,
                 attachment_ids=attachment_ids,
+                reasoning_effort=body.reasoning_effort,
             ):
                 yield chunk
 
@@ -438,10 +471,75 @@ async def decide_action(
                 model_ref=body.model,
                 mode=body.mode,
                 agent_slug=body.agent_slug or "prime",
+                reasoning_effort=body.reasoning_effort,
+                approve_all_pending=bool(body.approve_all_pending),
+                reject_all_pending=bool(body.reject_all_pending),
             ):
                 yield chunk
 
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/export/table-xlsx")
+def export_table_xlsx(
+    body: TableExportRequest,
+    _user: User = Depends(get_current_user),
+) -> Response:
+    """Export any structured Markdown table to a Pfizer-styled native .xlsx workbook."""
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Table Export"
+
+    header_fill = PatternFill(start_color="0000C9", end_color="0000C9", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    stripe_fill = PatternFill(start_color="F5F7FF", end_color="F5F7FF", fill_type="solid")
+    body_font = Font(name="Calibri", size=10.5, color="0F172A")
+
+    col_widths: list[int] = []
+    row_offset = 1
+    if body.headers:
+        ws.append(body.headers)
+        for col_idx, val in enumerate(body.headers, start=1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(vertical="center", horizontal="left", wrap_text=True)
+            col_widths.append(min(54, max(12, len(str(val or "")) + 4)))
+        ws.freeze_panes = "A2"
+        row_offset = 2
+
+    for r_idx, row in enumerate(body.rows):
+        ws.append(row)
+        excel_row = row_offset + r_idx
+        for col_idx, val in enumerate(row, start=1):
+            cell = ws.cell(row=excel_row, column=col_idx)
+            cell.font = body_font
+            cell.alignment = Alignment(vertical="top", horizontal="left", wrap_text=True)
+            if r_idx % 2 == 1:
+                cell.fill = stripe_fill
+            width_needed = min(56, max(10, len(str(val or "")) + 3))
+            if col_idx - 1 < len(col_widths):
+                col_widths[col_idx - 1] = max(col_widths[col_idx - 1], width_needed)
+            else:
+                col_widths.append(width_needed)
+
+    for col_idx, w in enumerate(col_widths, start=1):
+        col_letter = openpyxl.utils.get_column_letter(col_idx)
+        ws.column_dimensions[col_letter].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", (body.filename or "prime-table-export.xlsx").strip())
+    if not safe_name.lower().endswith(".xlsx"):
+        safe_name += ".xlsx"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
 
 
 @router.get("/usage")

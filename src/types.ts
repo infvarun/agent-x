@@ -422,6 +422,30 @@ export interface SessionFile {
   updated_at?: string;
 }
 
+export interface VisualAuditIssue {
+  type: string;
+  slide?: number;
+  detail: string;
+  suggestion?: string;
+  source?: "dom" | "vision";
+}
+
+export interface VisionCritiqueSummary {
+  model?: string;
+  passed: boolean;
+  score: number;
+  summary: string;
+  views_checked?: number;
+}
+
+export interface VisualAuditReport {
+  passed: boolean;
+  issue_count: number;
+  slides_checked: number;
+  issues: VisualAuditIssue[];
+  vision_critique?: VisionCritiqueSummary | null;
+}
+
 export interface BrowserFrameData {
   step: number;
   label: string;
@@ -430,6 +454,7 @@ export interface BrowserFrameData {
   file: SessionFile;
   console_errors: string[];
   failed_requests: string[];
+  visual_audit?: VisualAuditReport;
 }
 
 export interface AgentDefinition {
@@ -488,8 +513,29 @@ export interface SkillPackageSummary {
   updated_at: string;
 }
 
+export interface SkillValidationCheck {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+}
+
+export interface SkillValidationReport {
+  valid: boolean;
+  score: number;
+  passed: number;
+  total: number;
+  errors: string[];
+  warnings: string[];
+  checks: SkillValidationCheck[];
+  skill_md_lines: number;
+  has_evals: boolean;
+  eval_count: number;
+}
+
 export interface SkillPackageDetail extends SkillPackageSummary {
   metadata: Record<string, unknown>;
+  validation?: SkillValidationReport;
   files: SkillFileItem[];
 }
 
@@ -539,6 +585,7 @@ export interface SqlResultData {
 }
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "reject";
+export type ReasoningEffort = "auto" | "low" | "medium" | "high";
 
 export interface Artifact {
   kind:
@@ -578,8 +625,32 @@ export interface ConversationSummary {
   pending_actions: number;
   preview?: string;
   message_count?: number;
+  file_count?: number;
+  has_html?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface AppPulseItem {
+  app_id: number;
+  team_id: number;
+  team_name: string;
+  name: string;
+  number: string;
+  initials: string;
+  configured: boolean;
+  approval_status: "approved" | "pending" | "rejected" | string;
+  can_configure: boolean;
+  health: "HEALTHY" | "DEGRADED" | "CRITICAL" | string | null;
+  open_incidents: number;
+  critical_incidents: number;
+  open_problems: number;
+  top_incident: {
+    number: string;
+    priority: string;
+    short_description: string;
+  } | null;
+  app: TeamApp;
 }
 
 export interface ChatAttachment {
@@ -754,4 +825,26 @@ export interface ModelRoutingPayload {
   default_model: string;
   routes: Record<string, string>;
   slots: ModelRoutingSlot[];
+}
+
+export interface SlashSkillCommand {
+  command: string;
+  slug: string;
+  title: string;
+  category: string;
+  skill_slug: string;
+  skill_id?: number | null;
+  skill_file: string;
+  summary: string;
+  when_to_use: string;
+  output_format: string;
+  example_prompt: string;
+  connectors: string[];
+  icon: string;
+  first_comer_safe: boolean;
+}
+
+export interface SlashCommandsPayload {
+  commands: SlashSkillCommand[];
+  composer_hints: string[];
 }

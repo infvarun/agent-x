@@ -264,6 +264,132 @@ def list_my_apps(
     return [_app_view(app, team_name=team_name, session=session, user=user) for app, team_name in rows]
 
 
+@router.get("/my-apps/pulse")
+async def list_my_apps_pulse(
+    team_id: int | None = Query(default=None),
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    """Return lightweight live health & open-work pulse for the signed-in user's onboarded apps."""
+    stmt = (
+        select(TeamApplication, Team.name)
+        .join(Team, Team.id == TeamApplication.team_id)
+        .join(TeamMember, TeamMember.team_id == Team.id)
+        .where(
+            TeamMember.user_id == user.id,
+            TeamMember.approval_status == "approved",
+            Team.approval_status == "approved",
+            TeamApplication.approval_status != "rejected",
+        )
+        .order_by(col(TeamApplication.name))
+    )
+    if team_id is not None:
+        stmt = stmt.where(TeamApplication.team_id == team_id)
+    rows = session.exec(stmt).all()
+    if not rows:
+        return []
+
+    itsm = get_itsm()
+    obs = get_observability()
+
+    def _initials(name: str) -> str:
+        parts = [p for p in (name or "").replace("-", " ").split() if p]
+        if len(parts) >= 2:
+            return (parts[0][0] + parts[1][0]).upper()
+        return (name or "AP")[:2].upper()
+
+    async def _pulse_one(app: TeamApplication, team_name: str) -> dict[str, Any]:
+        view = _app_view(app, team_name=team_name, session=session, user=user)
+        base: dict[str, Any] = {
+            "app_id": app.id,
+            "team_id": app.team_id,
+            "team_name": team_name,
+            "name": app.name,
+            "number": app.number,
+            "initials": _initials(app.name),
+            "configured": bool(view.get("configured")),
+            "approval_status": view.get("approval_status") or "approved",
+            "can_configure": bool(view.get("can_configure")),
+            "health": None,
+            "open_incidents": 0,
+            "critical_incidents": 0,
+            "open_problems": 0,
+            "top_incident": None,
+            "app": view,
+        }
+        if base["approval_status"] != "approved" or not base["configured"]:
+            return base
+
+        envs = view.get("environments") or []
+        default_env = envs[0]["name"] if envs and isinstance(envs[0], dict) and envs[0].get("name") else "Production"
+        cfg = _env_cfg(app, default_env)
+        group = (cfg.get("assignment_group") or "").strip()
+        service = (cfg.get("service") or "").strip()
+        offering = (cfg.get("offering") or "").strip()
+        entity = (cfg.get("dynatrace_entity") or "").strip()
+
+        async def _safe_incidents() -> list[dict[str, Any]]:
+            if not group:
+                return []
+            try:
+                return await itsm.list_incidents(group, service=service, offering=offering, state="all")
+            except Exception:
+                return []
+
+        async def _safe_entity() -> dict[str, Any] | None:
+            if not entity:
+                return None
+            try:
+                return await obs.get_entity(entity)
+            except Exception:
+                return None
+
+        async def _safe_problems() -> list[dict[str, Any]]:
+            if not entity:
+                return []
+            try:
+                return await obs.list_problems(entity, hours=72)
+            except Exception:
+                return []
+
+        incidents, dt_entity, dt_problems = await asyncio.gather(
+            _safe_incidents(),
+            _safe_entity(),
+            _safe_problems(),
+        )
+        open_incs = [
+            inc for inc in incidents
+            if str(inc.get("state") or "").strip().lower() not in ("resolved", "closed", "cancelled", "canceled")
+        ]
+        crit_incs = [
+            inc for inc in open_incs
+            if str(inc.get("priority") or "").strip().startswith(("1", "2"))
+        ]
+        open_probs = [
+            p for p in dt_problems
+            if str(p.get("status") or "").strip().upper() == "OPEN"
+        ]
+        sorted_incs = sorted(open_incs, key=lambda r: str(r.get("priority") or "9"))
+        top = sorted_incs[0] if sorted_incs else None
+
+        base["health"] = (dt_entity or {}).get("health") if isinstance(dt_entity, dict) else None
+        base["open_incidents"] = len(open_incs)
+        base["critical_incidents"] = len(crit_incs)
+        base["open_problems"] = len(open_probs)
+        base["top_incident"] = (
+            {
+                "number": str(top.get("number") or ""),
+                "priority": str(top.get("priority") or ""),
+                "short_description": str(top.get("short_description") or ""),
+            }
+            if top
+            else None
+        )
+        return base
+
+    return list(await asyncio.gather(*(_pulse_one(a, tn) for a, tn in rows[:12])))
+
+
 @router.get("/teams/{team_id}/apps")
 def list_team_apps(
     team_id: int,

@@ -33,8 +33,20 @@ from pypdf import PdfReader
 from sqlmodel import Session, col, select
 
 from ..models import SkillFile, SkillPackage, User, iso_utc, utcnow
+from .curated_skills_pack import build_curated_skill_defaults
+from .dynatrace_skill_pack import (
+    DYNATRACE_SKILL_SLUG,
+    build_dynatrace_skill_default,
+    read_vendored_dynatrace_file,
+)
 from .gsap_skill_pack import build_gsap_motion_studio_default
 from .providers import ProviderError, get_provider_registry
+from .skill_creator_pack import (
+    SKILL_CREATOR_DISTILL_GUIDE,
+    build_skill_creator_default,
+    build_starter_evals_json,
+    validate_skill_files,
+)
 
 SKILLS_ROOT = Path(__file__).resolve().parents[2] / "skills_store"
 
@@ -193,16 +205,22 @@ async def _ai_distill_skill(
     prompt = (
         f"You are an enterprise Agent Skill Architect creating a standardized multi-file skill package named `{display_name}` (slug `{slug}`).\n"
         f"Target agents: {', '.join(target_agents) or 'prime'}.\n\n"
+        f"{SKILL_CREATOR_DISTILL_GUIDE}\n\n"
         f"RAW ADMIN INSTRUCTIONS:\n{raw_instructions[:3000] or '(none)'}\n\n"
         f"UPLOADED SOURCES:\n" + ("\n\n".join(source_snippets) or "(none)") + "\n\n"
-        "Return ONLY valid JSON with these exact keys (no markdown fences, no emojis):\n"
+        "Return ONLY valid JSON with these exact keys (no markdown fences, no emojis, no `<` or `>` in description):\n"
         "{\n"
-        '  "description": "2-sentence trigger and capability description telling agents exactly when and how to use this skill.",\n'
+        '  "description": "Pushy 2-3 sentence trigger and capability description (<= 1024 chars, NO angle brackets) stating both what this skill does AND the exact user phrases/contexts when agents should activate it.",\n'
         '  "display_description": "1-sentence concise summary for UI cards.",\n'
-        '  "workflow_steps": ["Step 1...", "Step 2...", "Step 3...", "Step 4..."],\n'
-        '  "boundaries": ["Boundary rule 1...", "Boundary rule 2...", "Boundary rule 3..."],\n'
-        '  "sop_markdown": "Clean structured Markdown SOP distilled from the sources with headings, tables, and checklists.",\n'
-        '  "examples_markdown": "2 worked operational examples showing user request -> tool/script steps -> clean expected output."\n'
+        '  "workflow_steps": ["Imperative step 1 explaining why...", "Step 2...", "Step 3...", "Step 4..."],\n'
+        '  "boundaries": ["Boundary rule 1 with brief rationale...", "Boundary rule 2...", "Boundary rule 3..."],\n'
+        '  "sop_markdown": "Clean structured Markdown SOP distilled from the sources with headings, tables, output format template, and checklists.",\n'
+        '  "examples_markdown": "2 worked operational examples showing realistic user request -> tool/script steps -> clean expected output.",\n'
+        '  "evals": [\n'
+        '    {"prompt": "Realistic engineer prompt 1...", "expected_output": "Success summary...", "expectations": ["Verifiable assertion 1", "Verifiable assertion 2"]},\n'
+        '    {"prompt": "Realistic engineer prompt 2...", "expected_output": "Success summary...", "expectations": ["Verifiable assertion 1", "Verifiable assertion 2"]},\n'
+        '    {"prompt": "Realistic edge-case prompt 3...", "expected_output": "Success summary...", "expectations": ["Verifiable assertion 1", "Verifiable assertion 2"]}\n'
+        "  ]\n"
         "}"
     )
 
@@ -357,6 +375,7 @@ def _save_skill_package_files(
     source_summary: str,
     created_by: str,
     files_map: dict[str, str],
+    version: str = "1.0.0",
 ) -> SkillPackage:
     skill = SkillPackage(
         slug=slug,
@@ -365,7 +384,7 @@ def _save_skill_package_files(
         description=description,
         compatibility=compatibility,
         license=license_str or "Pfizer Internal",
-        version="1.0.0",
+        version=version or "1.0.0",
         scope=scope if scope in ("global", "team", "app") else "global",
         scope_team_id=scope_team_id,
         scope_app_id=scope_app_id,
@@ -505,6 +524,15 @@ async def generate_skill_package(
         )
     files_map["examples/EXAMPLES.md"] = examples_md
 
+    # 4b. evals/evals.json (conforming to skill-creator/references/schemas.md)
+    ai_evals = ai_out.get("evals") if ai_out and isinstance(ai_out.get("evals"), list) else None
+    files_map["evals/evals.json"] = build_starter_evals_json(
+        slug=slug,
+        display_name=display_name,
+        script_paths=script_paths,
+        ai_evals=ai_evals,
+    )
+
     # 5. upstream/SHA256SUMS + references/provenance.md
     sha_manifest = _rebuild_upstream_sha256sums(files_map)
     if sha_manifest:
@@ -517,7 +545,8 @@ async def generate_skill_package(
         f"- Generated at: {iso_utc(utcnow())}",
         f"- Scope: `{scope}`",
         f"- Target agents: {', '.join(f'`{a}`' for a in agents_list)}",
-        f"- Synthesis mode: {'AI-assisted + deterministic package validator' if ai_out else 'Deterministic structured package generator'}",
+        "- Authoring standard: `skill-creator` v1 (frontmatter spec + progressive disclosure + `evals/evals.json`)",
+        f"- Synthesis mode: {'AI-assisted (`skill-creator` guide) + deterministic spec validator' if ai_out else 'Deterministic `skill-creator` structured package generator'}",
         f"- License: {license_str}",
         "",
         "## Uploaded Source Inventory",
@@ -537,12 +566,16 @@ async def generate_skill_package(
     ])
     files_map["references/provenance.md"] = "\n".join(prov_lines)
 
-    # 6. Top-level SKILL.md entry point
-    final_desc = (
+    # 6. Top-level SKILL.md entry point (strictly validated per skill-creator/scripts/quick_validate.py)
+    raw_final_desc = (
         description.strip()
         or (str(ai_out.get("description") or "").strip() if ai_out else "")
-        or f"Apply Pfizer Digital's {display_name} standard operating procedure, reference guidelines, and bundled scripts. Use when tasks match {display_name}."
+        or (
+            f"Apply Pfizer Digital's {display_name} standard operating procedure, reference guidelines, and bundled scripts. "
+            f"Use this skill whenever the user asks about {display_name}, related troubleshooting, validation checks, or remediation workflows."
+        )
     )
+    final_desc = raw_final_desc.replace("<", "").replace(">", "").strip()[:1024]
     display_desc = (
         (str(ai_out.get("display_description") or "").strip() if ai_out else "")
         or (final_desc[:160] + ("..." if len(final_desc) > 160 else ""))
@@ -639,7 +672,7 @@ def import_skill_zip(
     if not raw_entries:
         raise ValueError("ZIP archive contains no readable files.")
 
-    # Strip common single top-level wrapper folder if SKILL.md is inside `<folder>/SKILL.md`
+    # Strip common single top-level wrapper folder OR plugin-style `skills/<slug>/SKILL.md` archive root
     keys = list(raw_entries.keys())
     if "SKILL.md" not in raw_entries:
         top_dirs = {k.split("/", 1)[0] for k in keys if "/" in k}
@@ -647,9 +680,27 @@ def import_skill_zip(
             prefix = next(iter(top_dirs)) + "/"
             if all(k.startswith(prefix) for k in keys):
                 raw_entries = {k[len(prefix):]: v for k, v in raw_entries.items()}
+                keys = list(raw_entries.keys())
 
     if "SKILL.md" not in raw_entries:
-        raise ValueError("ZIP package must contain a top-level SKILL.md file.")
+        # Support Claude/plugin-style bundles (e.g. `.claude-plugin/plugin.json` + `skills/<name>/SKILL.md`)
+        skill_md_candidates = sorted(
+            [k for k in keys if k == "SKILL.md" or k.endswith("/SKILL.md")],
+            key=lambda p: (p.count("/"), len(p)),
+        )
+        if skill_md_candidates:
+            chosen_md = skill_md_candidates[0]
+            skill_prefix = chosen_md[: -len("SKILL.md")]
+            scoped_entries = {
+                k[len(skill_prefix):]: v
+                for k, v in raw_entries.items()
+                if k.startswith(skill_prefix) and k[len(skill_prefix):]
+            }
+            if "SKILL.md" in scoped_entries:
+                raw_entries = scoped_entries
+
+    if "SKILL.md" not in raw_entries:
+        raise ValueError("ZIP package must contain a SKILL.md file (at root, inside <folder>/, or inside skills/<name>/).")
 
     files_map: dict[str, str] = {}
     for k, v in raw_entries.items():
@@ -822,12 +873,190 @@ def skill_summary_view(session: Session, skill: SkillPackage) -> dict[str, Any]:
     }
 
 
+def validate_skill_package(session: Session, skill: SkillPackage) -> dict[str, Any]:
+    """Run `skill-creator` quick_validate + progressive-disclosure + evals checks against a SkillPackage."""
+    files = session.exec(
+        select(SkillFile).where(SkillFile.skill_id == skill.id).order_by(col(SkillFile.path))
+    ).all()
+    return validate_skill_files({f.path: f.content for f in files})
+
+
+async def optimize_skill_description(
+    session: Session,
+    skill: SkillPackage,
+    *,
+    model_ref: str | None = None,
+    use_ai: bool = True,
+    apply: bool = True,
+) -> dict[str, Any]:
+    """Optimize a skill's YAML frontmatter trigger description and write `evals/trigger-evals.json`
+    following the `skill-creator` Description Optimization guide (no angle brackets, <= 1024 chars,
+    explicitly addressing undertriggering with realistic should-trigger / should-not-trigger queries).
+    """
+    files = session.exec(
+        select(SkillFile).where(SkillFile.skill_id == skill.id).order_by(col(SkillFile.path))
+    ).all()
+    fmap = {f.path: f.content for f in files}
+    skill_md = fmap.get("SKILL.md", "")
+    fm, body = parse_skill_frontmatter(skill_md)
+    original_desc = str(fm.get("description") or skill.description or "").strip()
+    sop_excerpt = (fmap.get("references/sop-reference.md") or "")[:1800]
+
+    suggested_desc = ""
+    rationale = ""
+    trigger_evals: list[dict[str, Any]] = []
+    used_ai = False
+
+    registry = get_provider_registry()
+    chosen_model = (model_ref or registry.default_model) if use_ai else ""
+    if use_ai and chosen_model:
+        prompt = (
+            f"You are applying the official `skill-creator` Description Optimization workflow to skill `{skill.slug}` ({skill.display_name}).\n"
+            f"CURRENT DESCRIPTION:\n{original_desc}\n\n"
+            f"SKILL.MD EXCERPT:\n{body[:2400]}\n\n"
+            f"SOP REFERENCE EXCERPT:\n{sop_excerpt}\n\n"
+            "Rules:\n"
+            "- Write an improved `description` (<= 900 chars, NO `<` or `>` characters, no emojis) describing BOTH what the skill does AND specific triggers/phrases so agents do NOT undertrigger.\n"
+            "- Generate 6 realistic trigger eval queries: 3 with `should_trigger: true` (varied natural phrasing, implicit & explicit needs) and 3 near-miss negatives with `should_trigger: false`.\n"
+            "Return ONLY strict JSON:\n"
+            '{"description": "...", "rationale": "...", "trigger_evals": [{"query": "...", "should_trigger": true}]}'
+        )
+        try:
+            from ..config import get_settings
+            from .copilot_sdk_runtime import _ollama_reasoning_effort, _strip_think_tags, ensure_copilot_client
+            from .file_store import get_workspace_root
+            from .providers import ProviderRegistry
+
+            is_mocked_stream = (
+                "stream_chat" in registry.__dict__
+                or type(registry).stream_chat is not ProviderRegistry.stream_chat
+            )
+            raw_out = ""
+            if get_settings().harness_engine == "copilot-sdk" and not is_mocked_stream:
+                import uuid
+
+                byok = registry.build_copilot_byok_config(chosen_model)
+                client = await ensure_copilot_client()
+                tmp_dir = (get_workspace_root() / f"skill_opt_{skill.slug}_{uuid.uuid4().hex[:8]}").resolve()
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                sdk_sess = await client.create_session(
+                    model=byok["model_id"],
+                    provider=byok["provider_config"],  # type: ignore[arg-type]
+                    tools=[],
+                    available_tools=[],
+                    working_directory=str(tmp_dir),
+                    enable_skills=False,
+                    system_message={"mode": "replace", "content": "Return strict JSON only. No prose outside JSON."},
+                    reasoning_effort=_ollama_reasoning_effort(byok),
+                    streaming=False,
+                )
+                try:
+                    reply = await sdk_sess.send_and_wait(prompt, timeout=28.0)
+                    raw_out = _strip_think_tags(str(getattr(getattr(reply, "data", None), "content", "") or "")).strip()
+                finally:
+                    try:
+                        await sdk_sess.disconnect()
+                    except Exception:
+                        pass
+            else:
+                chunks: list[str] = []
+
+                async def _collect() -> str:
+                    async for ev in registry.stream_chat(
+                        chosen_model,
+                        [
+                            {"role": "system", "content": "Return strict JSON only. No prose outside JSON."},
+                            {"role": "user", "content": prompt},
+                        ],
+                        tools=None,
+                    ):
+                        if ev["type"] == "token":
+                            chunks.append(ev["text"])
+                    return "".join(chunks).strip()
+
+                raw_out = await asyncio.wait_for(_collect(), timeout=20.0)
+
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out.strip(), flags=re.IGNORECASE)
+            s_idx, e_idx = cleaned.find("{"), cleaned.rfind("}")
+            if s_idx != -1 and e_idx != -1:
+                parsed = json.loads(cleaned[s_idx : e_idx + 1])
+                if isinstance(parsed, dict) and str(parsed.get("description") or "").strip():
+                    suggested_desc = str(parsed["description"]).replace("<", "").replace(">", "").strip()[:1024]
+                    rationale = str(parsed.get("rationale") or "").strip()
+                    raw_te = parsed.get("trigger_evals")
+                    if isinstance(raw_te, list):
+                        for row in raw_te[:12]:
+                            if isinstance(row, dict) and str(row.get("query") or "").strip():
+                                trigger_evals.append({
+                                    "query": str(row["query"]).strip(),
+                                    "should_trigger": bool(row.get("should_trigger")),
+                                })
+                    used_ai = True
+        except Exception:
+            pass
+
+    if not suggested_desc:
+        base_sentence = original_desc.rstrip(".") or f"Execute the {skill.display_name} workflow and standard operating procedure"
+        trigger_clause = (
+            f"Make sure to use this skill whenever the user asks about {skill.display_name}, "
+            f"requests step-by-step diagnosis, runbook guidance, scripts, validation checks, or troubleshooting "
+            f"related to `{skill.slug}` — even if they do not name the skill directly."
+        )
+        suggested_desc = (
+            base_sentence if "whenever" in base_sentence.lower() or "use this skill when" in base_sentence.lower()
+            else f"{base_sentence}. {trigger_clause}"
+        ).replace("<", "").replace(">", "").strip()[:1024]
+        rationale = "Added explicit when-to-trigger phrasing per `skill-creator` guidance to reduce undertriggering."
+
+    if not trigger_evals:
+        trigger_evals = [
+            {"query": f"Walk me through the {skill.display_name} procedure for an active production issue.", "should_trigger": True},
+            {"query": f"What validation checks and rollback steps apply before executing {skill.display_name}?", "should_trigger": True},
+            {"query": f"Can you share a worked example and checklist for {skill.display_name}?", "should_trigger": True},
+            {"query": "Write a haiku about rainy Monday mornings.", "should_trigger": False},
+            {"query": "What is the current Pfizer HR holiday calendar policy for next year?", "should_trigger": False},
+            {"query": "Summarize this unrelated quarterly marketing slide deck in 3 bullets.", "should_trigger": False},
+        ]
+
+    applied = False
+    if apply:
+        # Persist updated description cleanly inside SKILL.md YAML frontmatter
+        new_fm = dict(fm) if isinstance(fm, dict) else {}
+        new_fm.setdefault("name", skill.slug)
+        new_fm["description"] = suggested_desc
+        fm_yaml = yaml.safe_dump(new_fm, sort_keys=False, allow_unicode=True, width=100).strip()
+        new_skill_md = f"---\n{fm_yaml}\n---\n\n{body.lstrip()}"
+        upsert_skill_file(session, skill, "SKILL.md", new_skill_md)
+        upsert_skill_file(
+            session,
+            skill,
+            "evals/trigger-evals.json",
+            json.dumps(trigger_evals, indent=2, ensure_ascii=False) + "\n",
+        )
+        applied = True
+
+    validation = validate_skill_package(session, skill)
+    return {
+        "skill_id": skill.id,
+        "slug": skill.slug,
+        "original_description": original_desc,
+        "suggested_description": suggested_desc,
+        "rationale": rationale,
+        "trigger_evals": trigger_evals,
+        "used_ai": used_ai,
+        "applied": applied,
+        "validation": validation,
+        "skill": skill_detail_view(session, skill) if applied else None,
+    }
+
+
 def skill_detail_view(session: Session, skill: SkillPackage) -> dict[str, Any]:
     files = session.exec(
         select(SkillFile).where(SkillFile.skill_id == skill.id).order_by(col(SkillFile.path))
     ).all()
     base = skill_summary_view(session, skill)
     base["metadata"] = skill.metadata_json or {}
+    base["validation"] = validate_skill_files({f.path: f.content for f in files})
     base["files"] = [
         {
             "id": f.id,
@@ -854,11 +1083,25 @@ def read_skill_package_file(session: Session, skill_slug: str, path: str = "SKIL
     skill = session.exec(select(SkillPackage).where(SkillPackage.slug == skill_slug.strip().lower())).first()
     if not skill:
         return {"error": f"Skill package '{skill_slug}' not found."}
-    norm = normalize_skill_path(path or "SKILL.md")
+    raw_req = (path or "SKILL.md").replace("\\", "/").strip().lstrip("/")
+    if not raw_req or "\x00" in raw_req or ".." in Path(raw_req).parts:
+        raise ValueError("Path traversal ('..') is not allowed in skill files.")
+    norm = normalize_skill_path(raw_req)
     row = session.exec(
         select(SkillFile).where(SkillFile.skill_id == skill.id, SkillFile.path == norm)
     ).first()
     if not row:
+        if skill.slug == DYNATRACE_SKILL_SLUG:
+            vendor_content = read_vendored_dynatrace_file(raw_req) or read_vendored_dynatrace_file(norm)
+            if vendor_content is not None:
+                return {
+                    "skill": skill.slug,
+                    "display_name": skill.display_name,
+                    "path": raw_req,
+                    "size_bytes": len(vendor_content.encode("utf-8")),
+                    "sha256": sha256_text(vendor_content),
+                    "content": vendor_content,
+                }
         avail = [
             f.path
             for f in session.exec(select(SkillFile).where(SkillFile.skill_id == skill.id).order_by(col(SkillFile.path))).all()
@@ -927,64 +1170,7 @@ def seed_default_skill_packages(session: Session) -> None:
                 "upstream/PFZ-SOP-OPS-014.txt": "Pfizer Digital Standard Operating Procedure PFZ-SOP-OPS-014: Major Incident Triage & Escalation.\n",
             },
         },
-        {
-            "slug": "dynatrace-grail-dql",
-            "display_name": "Dynatrace Grail DQL Cookbook",
-            "description": (
-                "Author, validate, and run Dynatrace Query Language (DQL) pipelines against Grail logs to isolate HTTP 5xx bursts, "
-                "DB pool waits, trace IDs, and error aggregations by service."
-            ),
-            "compatibility": "Optimus Prime Multi-Agent Harness (Prime, Analyzer Agent).",
-            "license": "Pfizer Internal",
-            "scope": "global",
-            "target_agents": ["prime", "analyzer"],
-            "source_summary": "dql-patterns.md, error_spike.dql",
-            "files": {
-                "references/sop-reference.md": (
-                    "# Dynatrace Grail DQL Cookbook\n\n"
-                    "## Core Pipeline Structure\n\n"
-                    "Always construct DQL pipelines in clean piped stages:\n"
-                    "`fetch logs | filter <predicate> | summarize <agg> by <field> | sort <col> desc | limit <N>`\n\n"
-                    "## Recommended Queries\n\n"
-                    "- **Recent Errors:** `fetch logs | filter loglevel == \"ERROR\" | sort timestamp desc | limit 20`\n"
-                    "- **Errors by Service:** `fetch logs | filter loglevel == \"ERROR\" or loglevel == \"WARN\" | summarize count() by service.name | sort count desc`\n"
-                    "- **DB Pool Timeouts:** `fetch logs | filter contains(content, \"HikariPool\") or contains(content, \"timeout\") | sort timestamp desc | limit 25`\n"
-                ),
-                "references/runtime.md": (
-                    "# DQL Runtime Rules\n\n"
-                    "- Execute DQL via `query_dynatrace_dql(dql)` so results render in a copyable DQL card with CSV export.\n"
-                    "- Do not pass redundant application acronyms (like `PSP`) inside `contains(content, ...)` when the entity scope is already active.\n"
-                ),
-                "references/provenance.md": (
-                    "# Provenance\n\n"
-                    "- Authored by Pfizer Digital Observability Engineering.\n"
-                    "- Bundled with `scripts/error_spike.dql`.\n"
-                ),
-                "scripts/error_spike.dql": (
-                    "fetch logs\n"
-                    "| filter loglevel == \"ERROR\" or loglevel == \"WARN\"\n"
-                    "| summarize error_count = count() by service.name, loglevel\n"
-                    "| sort error_count desc\n"
-                    "| limit 20\n"
-                ),
-                "examples/EXAMPLES.md": (
-                    "# DQL Examples\n\n"
-                    "```dql\n"
-                    "fetch logs\n"
-                    "| filter loglevel == \"ERROR\"\n"
-                    "| sort timestamp desc\n"
-                    "| limit 20\n"
-                    "```\n"
-                ),
-                "upstream/error_spike.dql": (
-                    "fetch logs\n"
-                    "| filter loglevel == \"ERROR\" or loglevel == \"WARN\"\n"
-                    "| summarize error_count = count() by service.name, loglevel\n"
-                    "| sort error_count desc\n"
-                    "| limit 20\n"
-                ),
-            },
-        },
+        build_dynatrace_skill_default(),
         {
             "slug": "multi-dialect-sql-analytics",
             "display_name": "Multi-Dialect SQL Analytics Standard",
@@ -1177,40 +1363,85 @@ def seed_default_skill_packages(session: Session) -> None:
             },
         },
         build_gsap_motion_studio_default(),
+        build_skill_creator_default(),
+        *build_curated_skill_defaults(),
     ]
 
     for item in defaults:
-        if session.exec(select(SkillPackage).where(SkillPackage.slug == item["slug"])).first():
+        target_version = str(item.get("version") or "1.0.0")
+        existing = session.exec(select(SkillPackage).where(SkillPackage.slug == item["slug"])).first()
+        if existing and not (item.get("upgrade_if_version_differs") and existing.version != target_version):
             continue
         files_map = dict(item["files"])
         sha_manifest = _rebuild_upstream_sha256sums(files_map)
         if sha_manifest:
             files_map["upstream/SHA256SUMS"] = sha_manifest
         script_paths = [p for p in sorted(files_map.keys()) if p.startswith("scripts/")]
-        files_map["SKILL.md"] = _build_skill_md(
-            slug=item["slug"],
-            display_name=item["display_name"],
-            description=item["description"],
-            display_description=item["description"][:150],
-            compatibility=item["compatibility"],
-            license_str=item["license"],
-            author="Pfizer Digital Platform Engineering",
-            source_label=item["source_summary"],
-            scope=item["scope"],
-            target_agents=item["target_agents"],
-            workflow_steps=item.get("workflow_steps") or [
-                "Read `references/sop-reference.md` in full before executing tools or generating output.",
-                "Read `references/runtime.md` for runtime safety, validation, and hand-over rules.",
-                "Inspect `examples/EXAMPLES.md` and any bundled `scripts/*` as needed.",
-                "Deliver clean, emoji-free executive Markdown with structured tables and copyable blocks.",
-            ],
-            boundaries=item.get("boundaries") or [
-                "Do not run destructive commands or unapproved write operations.",
-                "Never fabricate IDs, metrics, or schema columns; ground all claims in real tool outputs.",
-            ],
-            script_paths=script_paths,
-        )
+        if isinstance(item.get("skill_md"), str) and item["skill_md"].strip():
+            files_map["SKILL.md"] = item["skill_md"]
+        else:
+            files_map["SKILL.md"] = _build_skill_md(
+                slug=item["slug"],
+                display_name=item["display_name"],
+                description=item["description"],
+                display_description=item["description"][:150],
+                compatibility=item["compatibility"],
+                license_str=item["license"],
+                author="Pfizer Digital Platform Engineering",
+                source_label=item["source_summary"],
+                scope=item["scope"],
+                target_agents=item["target_agents"],
+                workflow_steps=item.get("workflow_steps") or [
+                    "Read `references/sop-reference.md` in full before executing tools or generating output.",
+                    "Read `references/runtime.md` for runtime safety, validation, and hand-over rules.",
+                    "Inspect `examples/EXAMPLES.md` and any bundled `scripts/*` as needed.",
+                    "Deliver clean, emoji-free executive Markdown with structured tables and copyable blocks.",
+                ],
+                boundaries=item.get("boundaries") or [
+                    "Do not run destructive commands or unapproved write operations.",
+                    "Never fabricate IDs, metrics, or schema columns; ground all claims in real tool outputs.",
+                ],
+                script_paths=script_paths,
+            )
         fm, _ = parse_skill_frontmatter(files_map["SKILL.md"])
+        meta_json = fm.get("metadata") if isinstance(fm.get("metadata"), dict) else {}
+
+        if existing:
+            # In-place upgrade preserving skill.id while refreshing files & metadata cleanly
+            old_files = session.exec(select(SkillFile).where(SkillFile.skill_id == existing.id)).all()
+            for old_f in old_files:
+                session.delete(old_f)
+            session.flush()
+
+            existing.display_name = item["display_name"]
+            existing.description = item["description"]
+            existing.compatibility = item["compatibility"]
+            existing.license = item["license"]
+            existing.version = target_version
+            existing.target_agents = list(item["target_agents"])
+            existing.metadata_json = meta_json
+            existing.source_summary = item["source_summary"]
+            existing.updated_at = utcnow()
+            session.add(existing)
+            session.flush()
+
+            for raw_path, content in sorted(files_map.items()):
+                norm = normalize_skill_path(raw_path)
+                session.add(
+                    SkillFile(
+                        skill_id=existing.id,
+                        path=norm,
+                        content=content,
+                        mime_type=guess_mime(norm),
+                        size_bytes=len(content.encode("utf-8")),
+                        sha256=sha256_text(content),
+                    )
+                )
+            session.commit()
+            session.refresh(existing)
+            sync_skill_to_disk(session, existing)
+            continue
+
         _save_skill_package_files(
             session,
             slug=item["slug"],
@@ -1222,8 +1453,9 @@ def seed_default_skill_packages(session: Session) -> None:
             scope_team_id=None,
             scope_app_id=None,
             target_agents=item["target_agents"],
-            metadata_json=fm.get("metadata") if isinstance(fm.get("metadata"), dict) else {},
+            metadata_json=meta_json,
             source_summary=item["source_summary"],
             created_by="system@pfizer.com",
             files_map=files_map,
+            version=target_version,
         )

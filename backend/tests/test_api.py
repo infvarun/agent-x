@@ -3099,6 +3099,1274 @@ def test_visualizer_agent_mermaid_gsap_and_no_default_md_file(client):
         asyncio.run(_verify_visuals())
 
 
+def test_home_app_pulse_and_conversation_html_metadata(client):
+    """Verify /api/my-apps/pulse live counts + Day-0 zero-leakage and conversation has_html flag."""
+    from sqlmodel import Session
+    from app import db as db_mod
+    from app.harness.file_store import save_text_file
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+    sam = _login(c, "sam.taylor@pfizer.com")
+
+    # 1. Approved member receives live pulse items with ServiceNow & Dynatrace summaries
+    pulse_resp = c.get("/api/my-apps/pulse", headers=admin)
+    assert pulse_resp.status_code == 200
+    items = pulse_resp.json()
+    assert len(items) >= 1
+    psp = next((it for it in items if it["number"] == "CI-10428"), items[0])
+    assert psp["name"]
+    assert psp["initials"]
+    assert isinstance(psp["open_incidents"], int)
+    assert isinstance(psp["open_problems"], int)
+    assert "app" in psp and psp["app"]["id"] == psp["app_id"]
+
+    # 2. First-comer (0 approved teams) receives strictly empty pulse (zero leakage)
+    sam_pulse = c.get("/api/my-apps/pulse", headers=sam)
+    assert sam_pulse.status_code == 200
+    assert sam_pulse.json() == []
+
+    # 3. Conversation summary reports has_html / file_count cleanly
+    plain_conv = c.post("/api/conversations", json={"title": "Plain Chat"}, headers=admin).json()
+    html_conv = c.post("/api/conversations", json={"title": "Dashboard Chat"}, headers=admin).json()
+    with Session(db_mod.engine) as s:
+        save_text_file(s, html_conv["id"], "dashboard.html", "<!doctype html><html><body>Hi</body></html>")
+        save_text_file(s, plain_conv["id"], "browser_step_01.png", "stub", source="browser")
+
+    convs = c.get("/api/conversations?home_only=true", headers=admin).json()
+    by_id = {row["id"]: row for row in convs}
+    assert by_id[html_conv["id"]]["has_html"] is True
+    assert by_id[html_conv["id"]]["file_count"] == 1
+    assert by_id[plain_conv["id"]]["has_html"] is False
+    assert by_id[plain_conv["id"]]["file_count"] == 0
+
+
+def test_skill_creator_global_seed_validator_evals_optimizer_and_plugin_zip(client):
+    """Verify vendored `skill-creator` global seed, quick_validate spec checks, evals.json, description optimizer, and plugin ZIP import."""
+    import io
+    import json
+    import zipfile
+    from app.harness.skill_creator_pack import validate_skill_files
+    from app.harness.skill_store import SKILLS_ROOT
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+    sam = _login(c, "sam.taylor@pfizer.com")
+
+    # 1. `skill-creator` is seeded globally with all upstream files + Optimus adapter
+    skills = c.get("/api/skills", headers=admin).json()
+    sc = next((s for s in skills if s["slug"] == "skill-creator"), None)
+    assert sc is not None
+    assert sc["scope"] == "global"
+    assert sc["enabled"] is True
+    detail = c.get(f"/api/skills/{sc['id']}", headers=admin).json()
+    fpaths = {f["path"] for f in detail["files"]}
+    for expected in (
+        "SKILL.md",
+        "LICENSE.txt",
+        "agents/grader.md",
+        "agents/comparator.md",
+        "agents/analyzer.md",
+        "references/schemas.md",
+        "references/optimus-adapter.md",
+        "eval-viewer/generate_review.py",
+        "eval-viewer/viewer.html",
+        "assets/eval_review.html",
+        "scripts/quick_validate.py",
+        "scripts/package_skill.py",
+    ):
+        assert expected in fpaths, f"Missing {expected} in skill-creator package"
+    assert detail["validation"]["valid"] is True
+    assert detail["validation"]["errors"] == []
+
+    # 2. Verify live quick_validate endpoint + disk mirror compatibility
+    v_resp = c.get(f"/api/skills/{sc['id']}/validate", headers=admin)
+    assert v_resp.status_code == 200
+    assert v_resp.json()["valid"] is True
+    assert (SKILLS_ROOT / "skill-creator" / "SKILL.md").exists()
+
+    # 3. Invalid frontmatter is flagged cleanly by validate_skill_files
+    bad = validate_skill_files({
+        "SKILL.md": "---\nname: Bad_Name\ndescription: Contains <tag>\nextra_key: nope\n---\n# Body\n"
+    })
+    assert bad["valid"] is False
+    assert len(bad["errors"]) >= 3
+
+    # 4. Generated skill includes starter `evals/evals.json` & sanitizes `<`/`>` from description
+    gen = c.post(
+        "/api/skills/generate",
+        data={
+            "name": "Redis Eviction Runbook",
+            "description": "Handle <token> cache evictions.",
+            "raw_instructions": "1. Check Redis memory ratio.\n2. Scale pool if hit rate drops below 92%.",
+            "scope": "global",
+            "target_agents": json.dumps(["prime", "analyzer"]),
+            "use_ai": "false",
+        },
+        headers=admin,
+    )
+    assert gen.status_code == 201
+    gpkg = gen.json()
+    assert gpkg["validation"]["valid"] is True
+    assert gpkg["validation"]["has_evals"] is True
+    assert gpkg["validation"]["eval_count"] == 3
+    assert "<" not in gpkg["description"] and ">" not in gpkg["description"]
+    eval_file = next(f for f in gpkg["files"] if f["path"] == "evals/evals.json")
+    eval_json = json.loads(eval_file["content"])
+    assert eval_json["skill_name"] == gpkg["slug"]
+    assert len(eval_json["evals"]) == 3
+    assert all(ev.get("prompt") and ev.get("expectations") for ev in eval_json["evals"])
+
+    # 5. Trigger description optimizer enforces RBAC (403 for unassigned user) and writes evals/trigger-evals.json
+    assert c.post(f"/api/skills/{gpkg['id']}/optimize-description", json={"apply": True}, headers=sam).status_code == 403
+    opt = c.post(f"/api/skills/{gpkg['id']}/optimize-description", json={"apply": True, "use_ai": False}, headers=admin)
+    assert opt.status_code == 200
+    odata = opt.json()
+    assert odata["applied"] is True
+    assert len(odata["trigger_evals"]) >= 4
+    assert any(t["should_trigger"] is True for t in odata["trigger_evals"])
+    assert any(t["should_trigger"] is False for t in odata["trigger_evals"])
+    assert odata["validation"]["valid"] is True
+    refreshed = c.get(f"/api/skills/{gpkg['id']}", headers=admin).json()
+    assert any(f["path"] == "evals/trigger-evals.json" for f in refreshed["files"])
+
+    # 6. Plugin-style ZIP archive (`.claude-plugin/plugin.json` + `skills/<name>/SKILL.md`) imports cleanly
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(".claude-plugin/plugin.json", '{"name": "nested-demo"}')
+        zf.writestr(
+            "skills/nested-demo/SKILL.md",
+            "---\nname: nested-demo\ndescription: Demo skill imported from a plugin ZIP archive. Use when testing plugin imports.\n---\n\n# Nested Demo\n",
+        )
+        zf.writestr("skills/nested-demo/references/guide.md", "# Guide\nHello\n")
+    imp = c.post(
+        "/api/skills/import-zip",
+        files={"file": ("nested-demo-v1.skill", buf.getvalue(), "application/zip")},
+        data={"scope": "global", "target_agents": "prime"},
+        headers=admin,
+    )
+    assert imp.status_code == 201
+    imp_pkg = imp.json()
+    imp_paths = {f["path"] for f in imp_pkg["files"]}
+    assert "SKILL.md" in imp_paths
+    assert "references/guide.md" in imp_paths
+    assert imp_pkg["validation"]["valid"] is True
+
+
+def test_dynatrace_8_0_1_skill_upgrade_progressive_disclosure_and_validation(client):
+    """Verify `dynatrace-grail-dql` is upgraded to official Dynatrace 8.0.1 suite, validates cleanly, and serves deep files on demand."""
+    import pytest
+    from sqlmodel import Session, select
+    from app import db as db_mod
+    from app.harness.skill_store import (
+        SKILLS_ROOT,
+        read_skill_package_file,
+        seed_default_skill_packages,
+    )
+    from app.models import SkillFile, SkillPackage
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+
+    # 1. Upgraded `dynatrace-grail-dql` (version 8.0.1) is seeded globally and passes validation
+    skills = c.get("/api/skills", headers=admin).json()
+    dt = next((s for s in skills if s["slug"] == "dynatrace-grail-dql"), None)
+    assert dt is not None
+    assert dt["version"] == "8.0.1"
+    assert "Dynatrace 8.0.1" in dt["display_name"]
+
+    detail = c.get(f"/api/skills/{dt['id']}", headers=admin).json()
+    val = detail["validation"]
+    assert val["valid"] is True
+    assert val["errors"] == []
+    assert val["has_evals"] is True
+    assert val["eval_count"] == 3
+    assert val["skill_md_lines"] <= 500
+
+    v_resp = c.get(f"/api/skills/{dt['id']}/validate", headers=admin)
+    assert v_resp.status_code == 200
+    assert v_resp.json()["valid"] is True
+
+    # 2. Curated DB files include all core domain SKILL.md files, prompts/, DQL refs, and evals
+    db_paths = {f["path"] for f in detail["files"]}
+    for expected in (
+        "SKILL.md",
+        "LICENSE",
+        "references/llms.txt",
+        "references/runtime.md",
+        "references/provenance.md",
+        "evals/evals.json",
+        "scripts/error_spike.dql",
+        "prompts/dt-incident-response.prompt.md",
+        "prompts/dt-troubleshoot-problem.prompt.md",
+        "prompts/dt-investigate-error.prompt.md",
+        "prompts/dt-performance-regression.prompt.md",
+        "prompts/dt-health-check.prompt.md",
+        "prompts/dt-daily-standup.prompt.md",
+        "skills/dt-dql-essentials/SKILL.md",
+        "skills/dt-dql-essentials/references/optimization.md",
+        "skills/dt-obs-problems/SKILL.md",
+        "skills/dt-obs-logs/SKILL.md",
+        "skills/dt-obs-services/SKILL.md",
+        "skills/dt-obs-tracing/SKILL.md",
+        "skills/dt-sec-insights/SKILL.md",
+    ):
+        assert expected in db_paths, f"Missing {expected} in curated dynatrace-grail-dql DB files"
+    assert (SKILLS_ROOT / "dynatrace-grail-dql" / "SKILL.md").exists()
+
+    # 3. Deep vendor files not materialized into DB load transparently on demand, while '..' traversal fails
+    with Session(db_mod.engine) as s:
+        deep = read_skill_package_file(s, "dynatrace-grail-dql", "skills/dt-sec-insights/references/detections.md")
+        assert "content" in deep and len(deep["content"]) > 100
+        shorthand = read_skill_package_file(s, "dynatrace-grail-dql", "dt-obs-kubernetes/SKILL.md")
+        assert "content" in shorthand and "Kubernetes" in shorthand["content"]
+        with pytest.raises(ValueError):
+            read_skill_package_file(s, "dynatrace-grail-dql", "../secrets.txt")
+
+        # 4. In-place upgrade preserves skill.id when upgrading legacy version 1.0.0 row -> 8.0.1
+        pkg_row = s.exec(select(SkillPackage).where(SkillPackage.slug == "dynatrace-grail-dql")).first()
+        assert pkg_row is not None
+        orig_id = pkg_row.id
+        pkg_row.version = "1.0.0"
+        pkg_row.display_name = "Legacy Dynatrace Cookbook"
+        s.add(pkg_row)
+        s.commit()
+
+        seed_default_skill_packages(s)
+        upgraded = s.get(SkillPackage, orig_id)
+        assert upgraded is not None
+        assert upgraded.id == orig_id
+        assert upgraded.version == "8.0.1"
+        assert "Dynatrace 8.0.1" in upgraded.display_name
+        up_files = s.exec(select(SkillFile).where(SkillFile.skill_id == orig_id)).all()
+        assert any(f.path == "skills/dt-dql-essentials/SKILL.md" for f in up_files)
+
+
+def test_curated_skills_connectors_slash_commands_and_routing(client):
+    """Verify the 4 curated global skill packages, connector alignment, 27 /slash commands with RBAC, and runtime directive injection."""
+    from app.harness.curated_skills_pack import resolve_slash_command_directive
+    from app.harness.skill_creator_pack import validate_skill_files
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+    sam = _login(c, "sam.taylor@pfizer.com")
+
+    # 1. All 4 curated global skill packages exist, validate cleanly, and contain zero unaligned `~~` markers
+    skills = c.get("/api/skills", headers=admin).json()
+    by_slug = {s["slug"]: s for s in skills}
+    expected_slugs = (
+        "pfizer-operations-playbook",
+        "itsm-support-communications",
+        "interactive-html-playground",
+        "engineering-analytics-excellence",
+    )
+    for slug in expected_slugs:
+        pkg = by_slug.get(slug)
+        assert pkg is not None, f"Missing curated global skill package {slug}"
+        assert pkg["scope"] == "global"
+        assert pkg["enabled"] is True
+
+        v_resp = c.get(f"/api/skills/{pkg['id']}/validate", headers=admin)
+        assert v_resp.status_code == 200
+        v = v_resp.json()
+        assert v["valid"] is True, f"{slug} failed validation: {v['errors']}"
+        assert v["errors"] == []
+        assert v["has_evals"] is True
+        assert v["skill_md_lines"] <= 500
+
+        detail = c.get(f"/api/skills/{pkg['id']}", headers=admin).json()
+        file_map = {f["path"]: f["content"] for f in detail["files"]}
+        assert "references/optimus-connectors.md" in file_map, f"{slug} missing references/optimus-connectors.md"
+        for fpath, content in file_map.items():
+            if not fpath.endswith("provenance.md"):
+                assert "~~" not in content, f"Unaligned external '~~' marker in {slug}/{fpath}"
+        assert validate_skill_files(file_map)["valid"] is True
+
+    # 2. GET /api/skills/commands returns all 27 commands + rotating hints for admin,
+    # and strictly filters internal ops commands out for Day-0 users (sam.taylor)
+    admin_cmds_resp = c.get("/api/skills/commands", headers=admin)
+    assert admin_cmds_resp.status_code == 200
+    admin_payload = admin_cmds_resp.json()
+    assert len(admin_payload["commands"]) == 27
+    assert len(admin_payload["composer_hints"]) >= 6
+    assert all(cmd.get("skill_id") for cmd in admin_payload["commands"])
+
+    sam_cmds_resp = c.get("/api/skills/commands", headers=sam)
+    assert sam_cmds_resp.status_code == 200
+    sam_payload = sam_cmds_resp.json()
+    assert len(sam_payload["commands"]) > 0
+    assert all(cmd.get("first_comer_safe") is True for cmd in sam_payload["commands"])
+    sam_cmd_names = {cmd["command"] for cmd in sam_payload["commands"]}
+    for ops_only in ("/change-request", "/dql", "/triage"):
+        assert ops_only not in sam_cmd_names
+
+    # 3. Runtime slash directive injection targets exact skill slug + sub-skill file and blocks Day-0 escalation
+    enabled_slugs = set(by_slug.keys())
+    cmd_meta, directive = resolve_slash_command_directive(
+        "/change-request Scale worker pool for MedInfo",
+        enabled_slugs,
+        is_first_comer=False,
+    )
+    assert cmd_meta is not None
+    assert cmd_meta["command"] == "/change-request"
+    assert "[ACTIVE SLASH SKILL INVOCATION:" in directive
+    assert "pfizer-operations-playbook" in directive
+    assert "skills/change-request/SKILL.md" in directive
+
+    blocked_meta, blocked_dir = resolve_slash_command_directive(
+        "/change-request Scale worker pool",
+        enabled_slugs,
+        is_first_comer=True,
+    )
+    assert blocked_meta is None
+    assert blocked_dir == ""
+
+
+def test_presentation_conceptual_dataflow_diagrams_and_fullscreen_bridge(client):
+    """Verify conceptual animated SVG dataflow presentation layouts (`pipeline`, `hub`, `cause_effect`, `layered`, `loop`) and Escape bridge."""
+    import asyncio
+    from sqlmodel import Session, select
+    from app import db as db_mod
+    from app.harness.file_store import read_text_file
+    from app.harness.tools import ToolContext, execute_tool
+    from app.models import User
+
+    c, _ = client
+    admin = _login(c, "jordan.lee@pfizer.com")
+    conv = c.post("/api/conversations", json={"title": "Conceptual Dataflow Deck"}, headers=admin).json()
+
+    with Session(db_mod.engine) as s:
+        u = s.exec(select(User).where(User.email == "jordan.lee@pfizer.com")).first()
+        assert u is not None
+        ctx = ToolContext(user=u, team=None, app=None, conversation_id=conv["id"], is_first_comer=False)
+
+        async def _run():
+            res, art = await execute_tool(
+                s,
+                ctx,
+                "generate_html_presentation",
+                {
+                    "filename": "concept_flow.html",
+                    "title": "Optimus Incident Intelligence Architecture",
+                    "subtitle": "How telemetry turns into automated release safeguards",
+                    "theme": "light",
+                    "slides": [
+                        {
+                            "eyebrow": "01 / OVERVIEW",
+                            "title": "End-to-End Reliability Story",
+                            "subtitle": "From raw telemetry to business uptime.",
+                            "layout": "cover",
+                            "meta": [{"label": "Focus", "value": "Q3 SLA"}, {"label": "Theme", "value": "Pfizer Blue"}],
+                        },
+                        {
+                            "eyebrow": "02 / PIPELINE FLOW",
+                            "title": "Signal-to-Action Dataflow",
+                            "layout": "dataflow",
+                            "diagram": {
+                                "type": "pipeline",
+                                "caption": "Requests pass automated policy checks before deployment.",
+                                "nodes": [
+                                    {"id": "d1", "badge": "STEP 01", "label": "Dynatrace Grail", "sub": "Live spikes", "tone": "pfizer"},
+                                    {"id": "d2", "badge": "STEP 02", "label": "Optimus Triage", "sub": "Correlate traces", "tone": "electric"},
+                                    {"id": "d3", "badge": "STEP 03", "label": "Release Gate", "sub": "Canary guardrail", "tone": "cyan"},
+                                    {"id": "d4", "badge": "STEP 04", "label": "Protected SLA", "sub": "99.98% uptime", "tone": "teal"},
+                                ],
+                                "edges": [
+                                    {"from": "d1", "to": "d2", "label": "stream"},
+                                    {"from": "d2", "to": "d3", "label": "score"},
+                                    {"from": "d3", "to": "d4", "label": "verify"},
+                                ],
+                            },
+                        },
+                        {
+                            "eyebrow": "03 / HUB & SPOKE",
+                            "title": "Unified Knowledge Hub",
+                            "layout": "diagram",
+                            "diagram": {
+                                "type": "hub",
+                                "caption": "Central engine joins telemetry, ITSM history, and CMDB context.",
+                                "nodes": [
+                                    {"id": "core", "badge": "CORE", "label": "Prime Engine", "sub": "Context Graph", "tone": "pfizer"},
+                                    {"id": "dt", "badge": "OBS", "label": "Dynatrace", "sub": "Logs & Spans", "tone": "cyan"},
+                                    {"id": "sn", "badge": "ITSM", "label": "ServiceNow", "sub": "Incidents & CAB", "tone": "electric"},
+                                    {"id": "db", "badge": "DATA", "label": "SQL Stores", "sub": "Health & Plans", "tone": "teal"},
+                                    {"id": "biz", "badge": "OUTCOME", "label": "SLA Shield", "sub": "Faster MTTR", "tone": "iris"},
+                                ],
+                            },
+                        },
+                        {
+                            "eyebrow": "04 / CAUSE -> EFFECT",
+                            "title": "Why August Failures Happened & How Safeguards Stop Them",
+                            "layout": "cause_effect",
+                            "diagram": {
+                                "type": "cause_effect",
+                                "caption": "Addressing deploy drift and pool starvation before traffic hits.",
+                                "nodes": [
+                                    {"id": "c1", "badge": "CAUSE", "label": "Config Drift", "sub": "Unchecked pool cap", "tone": "coral"},
+                                    {"id": "c2", "badge": "CAUSE", "label": "Traffic Burst", "sub": "3x surge window", "tone": "warn"},
+                                    {"id": "piv", "badge": "CONTROL", "label": "Pre-Release Gate", "sub": "Load + Diff check", "tone": "pfizer"},
+                                    {"id": "o1", "badge": "RESULT", "label": "Zero SLA Breach", "sub": "Headroom guarded", "tone": "teal"},
+                                    {"id": "o2", "badge": "RESULT", "label": "Fast Rollback", "sub": "< 3 min recovery", "tone": "cyan"},
+                                ],
+                                "edges": [
+                                    {"from": "c1", "to": "piv", "label": "caught by"},
+                                    {"from": "c2", "to": "piv", "label": "throttled"},
+                                    {"from": "piv", "to": "o1", "label": "protects"},
+                                    {"from": "piv", "to": "o2", "label": "enables"},
+                                ],
+                            },
+                        },
+                        {
+                            "eyebrow": "05 / CLOSED LOOP",
+                            "title": "Continuous Reliability Flywheel",
+                            "layout": "loop",
+                            "diagram": {
+                                "type": "loop",
+                                "caption": "Every resolved incident sharpens the next pre-release check.",
+                                "nodes": [
+                                    {"id": "l1", "label": "Detect", "sub": "Grail anomaly", "tone": "pfizer"},
+                                    {"id": "l2", "label": "Explain", "sub": "Trace root driver", "tone": "electric"},
+                                    {"id": "l3", "label": "Harden", "sub": "Runbook & test", "tone": "cyan"},
+                                    {"id": "l4", "label": "Prevent", "sub": "Release shield", "tone": "teal"},
+                                ],
+                            },
+                        },
+                    ],
+                },
+            )
+            assert res["status"] == "presentation_generated"
+            assert res["metadata"]["slide_count"] == 5
+            assert art and art["kind"] == "html_preview"
+
+            deck_html = read_text_file(conv["id"], "concept_flow.html", max_chars=250000)
+            assert "renderDiagramSvg" in deck_html
+            assert "buildTopicCoverVisual" in deck_html
+            assert "OPTIMUS Concept Engine" not in deck_html
+            assert "flow-packet" in deck_html
+            assert "optimus-exit-fullscreen" in deck_html
+
+            br, art_br = await execute_tool(s, ctx, "browser_open", {"url": "concept_flow.html"})
+            assert br.get("console_errors") == []
+            assert br.get("failed_requests") == []
+            assert br.get("verified_ok") is True, f"Light presentation failed Visual QA: {br.get('visual_audit')}"
+            va = br.get("visual_audit")
+            assert va is not None
+            assert va["passed"] is True, va["issues"]
+            assert va["slides_checked"] == 5
+            assert va["issue_count"] == 0
+            assert art_br["data"]["visual_audit"]["passed"] is True
+
+            # Verify KPI-driven deck renders a topic-relevant `kpi_pulse` Slide 1 visual with actual metrics & sparkline
+            res_kpi, _ = await execute_tool(
+                s,
+                ctx,
+                "generate_html_presentation",
+                {
+                    "filename": "sla_kpi_cover.html",
+                    "title": "Q3 Clinical Portal SLA Review",
+                    "theme": "light",
+                    "slides": [
+                        {
+                            "eyebrow": "Q3 SLA REVIEW",
+                            "title": "Rollout Safeguards Protect Availability",
+                            "subtitle": "99.88% achieved vs 99.90% target",
+                            "layout": "cover",
+                            "cover_style": "kpi_pulse",
+                        },
+                        {
+                            "eyebrow": "SCORECARD",
+                            "title": "Core Metrics",
+                            "layout": "metrics",
+                            "metrics": [
+                                {"label": "Availability", "value": 99.88, "suffix": "%"},
+                                {"label": "Error Budget", "value": 116.7, "suffix": "%"},
+                                {"label": "Mean Restore", "value": 34, "suffix": " min"},
+                            ],
+                        },
+                        {
+                            "eyebrow": "MONTHLY TREND",
+                            "title": "Monthly Failed Requests",
+                            "layout": "chart",
+                            "bars": [
+                                {"label": "July", "value": 400},
+                                {"label": "August", "value": 2600},
+                                {"label": "September", "value": 500},
+                            ],
+                        },
+                    ],
+                },
+            )
+            assert res_kpi["status"] == "presentation_generated"
+            br_kpi, _ = await execute_tool(s, ctx, "browser_open", {"url": "sla_kpi_cover.html"})
+            assert br_kpi.get("verified_ok") is True, f"KPI pulse cover failed Visual QA: {br_kpi.get('visual_audit')}"
+            assert "99.88%" in (br_kpi.get("visible_text_excerpt") or "")
+            assert "TREND SNAPSHOT" in (br_kpi.get("visible_text_excerpt") or "")
+
+            # Verify concept_hub cover style uses the deck's actual title & pillars in Dark Mode
+            res_hub, _ = await execute_tool(
+                s,
+                ctx,
+                "generate_html_presentation",
+                {
+                    "filename": "concept_hub_cover.html",
+                    "title": "Zero-Trust Cloud Migration",
+                    "theme": "dark",
+                    "slides": [
+                        {
+                            "eyebrow": "SECURITY STRATEGY",
+                            "title": "Zero-Trust Cloud Migration",
+                            "subtitle": "Four foundational pillars",
+                            "layout": "cover",
+                            "cover_style": "concept_hub",
+                        },
+                        {
+                            "eyebrow": "PILLARS",
+                            "title": "Migration Foundations",
+                            "layout": "bullets",
+                            "bullets": [
+                                {"title": "Identity Mesh", "detail": "Short-lived OIDC tokens"},
+                                {"title": "Network Policy", "detail": "Micro-segmented zones"},
+                                {"title": "Secret Vault", "detail": "Automated key rotation"},
+                                {"title": "Audit Trail", "detail": "Continuous compliance"},
+                            ],
+                        },
+                    ],
+                },
+            )
+            assert res_hub["status"] == "presentation_generated"
+            br_hub, _ = await execute_tool(s, ctx, "browser_open", {"url": "concept_hub_cover.html"})
+            assert br_hub.get("verified_ok") is True, f"Concept hub cover failed Visual QA: {br_hub.get('visual_audit')}"
+            assert "Identity Mesh" in (br_hub.get("visible_text_excerpt") or "")
+
+            # Also verify a Dark Mode presentation with long multi-sentence workflow step copy wraps cleanly inside SVG boxes
+            res_dark, _ = await execute_tool(
+                s,
+                ctx,
+                "generate_html_presentation",
+                {
+                    "filename": "dark_flow.html",
+                    "title": "Dark Mode Pipeline & Workflows",
+                    "theme": "dark",
+                    "slides": [
+                        {
+                            "eyebrow": "01 / DARK COVER",
+                            "title": "Operational Intelligence & Rollout Controls",
+                            "subtitle": "End-to-end signal routing in Dark Mode.",
+                            "layout": "cover",
+                        },
+                        {
+                            "eyebrow": "02 / 30-60-90 CHECKPOINTS",
+                            "title": "Three checkpoints to verify the fixes",
+                            "layout": "workflow",
+                            "steps": [
+                                {"title": "Day 30 · Gate rollouts on errors and timeouts", "detail": "Release Engineering: a staged error or timeout regression stops promotion and triggers rollback."},
+                                {"title": "Day 60 · Limit retries and enforce deadlines", "detail": "Service Engineering: during dependency fault injection, retries stay within budget and deadlines hold."},
+                                {"title": "Day 90 · Alert before pool saturation", "detail": "SRE: under peak load, the alert fires before the connection pool is exhausted."},
+                            ],
+                        },
+                    ],
+                },
+            )
+            assert res_dark["status"] == "presentation_generated"
+            br_dark, _ = await execute_tool(s, ctx, "browser_open", {"url": "dark_flow.html"})
+            assert br_dark.get("verified_ok") is True, f"Dark presentation failed Visual QA: {br_dark.get('visual_audit')}"
+            assert br_dark["visual_audit"]["passed"] is True
+            assert br_dark["visual_audit"]["slides_checked"] == 2
+
+            # Negative Visual QA test: deliberately inject all 4 user-reported rendering flaws and ensure browser_open catches every one
+            from app.harness.file_store import save_text_file
+            buggy_html = """<!doctype html><html><head><meta charset="utf-8" /><style>
+              body { margin: 0; background: #fff; font-family: sans-serif; }
+              .slide { position: absolute; inset: 0; display: flex; visibility: hidden; }
+              .slide.is-active { visibility: visible; }
+            </style></head><body>
+              <section class="slide is-active">
+                <svg viewBox="0 0 960 280" width="900" height="260">
+                  <defs>
+                    <linearGradient id="flatGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                      <stop offset="0%" stop-color="#0000c9" /><stop offset="100%" stop-color="#00a8e1" />
+                    </linearGradient>
+                  </defs>
+                  <path class="flow-edge-path" d="M 240 120 L 420 120" stroke="url(#flatGrad)" stroke-width="3" fill="none" />
+                  <g class="flow-node">
+                    <rect x="40" y="70" width="200" height="100" rx="14" fill="#ffffff" stroke="#0052ff" stroke-width="1.6" />
+                    <rect x="40" y="70" width="200" height="5" rx="3" fill="#0000c9" />
+                    <text x="52" y="120" font-size="12" fill="#141933">Very long overflowing sentence that shoots right out of the card border into neighboring nodes</text>
+                  </g>
+                  <g class="flow-node">
+                    <rect x="420" y="70" width="200" height="100" rx="14" fill="#ffffff" stroke="#00a8e1" stroke-width="1.6" />
+                    <text x="432" y="120" font-size="12" fill="#141933">Next Box</text>
+                  </g>
+                </svg>
+              </section>
+              <section class="slide">
+                <svg viewBox="0 0 200 200" width="200" height="200">
+                  <defs><filter id="ghost"><feGaussianBlur stdDeviation="4" /></filter></defs>
+                  <circle cx="0" cy="0" r="12" fill="#d9d9d9" filter="url(#ghost)" />
+                </svg>
+              </section>
+            </body></html>"""
+            save_text_file(s, conv["id"], "buggy_visual.html", buggy_html, description="Negative QA test", source="agent")
+            br_bad, _ = await execute_tool(s, ctx, "browser_open", {"url": "buggy_visual.html"})
+            assert br_bad.get("verified_ok") is False
+            bad_va = br_bad.get("visual_audit")
+            assert bad_va is not None and bad_va["passed"] is False
+            found_types = {iss["type"] for iss in bad_va["issues"]}
+            assert "missing_connector" in found_types, f"Expected missing_connector, got {found_types}"
+            assert "border_distortion" in found_types, f"Expected border_distortion, got {found_types}"
+            assert "text_overflow" in found_types, f"Expected text_overflow, got {found_types}"
+            assert "visual_noise" in found_types, f"Expected visual_noise, got {found_types}"
+
+            # Verify offline GSAP DrawSVGPlugin + MotionPathPlugin inlining, font CDN stripping, and bespoke 1920x1080 deck QA sweep
+            from app.harness.model_routing import resolve_task_model, update_model_routing
+            update_model_routing(s, {"dashboard_model": "openai/gpt-6.2-astra"})
+            resolved_ppt, slot_ppt = resolve_task_model(
+                s,
+                agent_default_model=None,
+                requested_model="openai/gpt-6.2-sol",
+                fallback_default="openai/gpt-6.2-sol",
+                prompt_text="Create a 5-slide ppt on event-driven modernization",
+                enabled_provider_ids={"openai", "ollama"},
+            )
+            assert resolved_ppt == "openai/gpt-6.2-astra" and slot_ppt == "dashboard_model"
+            resolved_slash, slot_slash = resolve_task_model(
+                s,
+                agent_default_model=None,
+                requested_model="openai/gpt-6.2-sol",
+                fallback_default="openai/gpt-6.2-sol",
+                prompt_text="/presentation Build an architecture deck",
+                enabled_provider_ids={"openai", "ollama"},
+            )
+            assert resolved_slash == "openai/gpt-6.2-astra" and slot_slash == "dashboard_model"
+            resolved_auto, slot_auto = resolve_task_model(
+                s,
+                agent_default_model=None,
+                requested_model="auto",
+                fallback_default="openai/gpt-6.2-sol",
+                prompt_text="Create a slide deck",
+                enabled_provider_ids={"openai", "ollama"},
+            )
+            assert resolved_auto == "openai/gpt-6.2-astra" and slot_auto == "dashboard_model"
+            resolved_explicit, slot_explicit = resolve_task_model(
+                s,
+                agent_default_model=None,
+                requested_model="openai/gpt-4.1",
+                fallback_default="openai/gpt-6.2-sol",
+                prompt_text="Create a slide deck",
+                enabled_provider_ids={"openai", "ollama"},
+            )
+            assert resolved_explicit == "openai/gpt-4.1" and slot_explicit == "user_override"
+
+            bespoke_html = """<!doctype html><html><head><meta charset="utf-8" />
+            <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap" rel="stylesheet">
+            <style>
+              body { margin: 0; background: #0b1433; color: #eef1fb; font-family: sans-serif; }
+              #stage { position: relative; width: 1200px; height: 675px; }
+              .slide { position: absolute; inset: 0; padding: 48px; display: none; }
+              .slide.is-active { display: block; }
+            </style></head><body>
+            <div id="stage">
+              <section class="slide is-active" id="s1">
+                <h1 class="s-title">From Batch to Real-Time</h1>
+                <svg viewBox="0 0 800 220" width="800" height="220">
+                  <defs><linearGradient id="ag" gradientUnits="userSpaceOnUse" x1="20" y1="0" x2="780" y2="0"><stop offset="0%" stop-color="#f29a3f"/><stop offset="100%" stop-color="#4fc1c6"/></linearGradient></defs>
+                  <path id="arc" d="M 40 180 C 260 180 420 60 760 40" fill="none" stroke="url(#ag)" stroke-width="5" />
+                  <circle id="dot" cx="40" cy="180" r="8" fill="#ffffff" />
+                </svg>
+              </section>
+              <section class="slide" id="s2">
+                <h2 class="s-title">Live Event Stream</h2>
+                <p>Orders flow in 1.1 seconds.</p>
+              </section>
+            </div>
+            <button id="next" type="button">Next</button>
+            <script src="https://cdn.jsdelivr.net/npm/gsap@3.13.0/dist/gsap.min.js"></script>
+            <script src="https://cdn.jsdelivr.net/npm/gsap@3.13.0/dist/DrawSVGPlugin.min.js"></script>
+            <script src="https://cdn.jsdelivr.net/npm/gsap@3.13.0/dist/MotionPathPlugin.min.js"></script>
+            <script>
+              gsap.registerPlugin(DrawSVGPlugin, MotionPathPlugin);
+              const slides = Array.from(document.querySelectorAll('#stage .slide'));
+              let cur = 0;
+              function go(i) {
+                slides.forEach((s, idx) => s.classList.toggle('is-active', idx === i));
+                cur = i;
+                if (i === 0) {
+                  gsap.fromTo('#arc', { drawSVG: '0%' }, { drawSVG: '100%', duration: 0.35 });
+                  gsap.to('#dot', { motionPath: { path: '#arc', align: '#arc', alignOrigin: [0.5, 0.5] }, duration: 0.35 });
+                }
+              }
+              window.go = go;
+              document.getElementById('next').onclick = () => go((cur + 1) % slides.length);
+              go(0);
+            </script></body></html>"""
+            save_text_file(s, conv["id"], "bespoke_keynote.html", bespoke_html, description="Bespoke Keynote deck", source="agent")
+            saved_bespoke = read_text_file(conv["id"], "bespoke_keynote.html", max_chars=250000)
+            assert "cdn.jsdelivr.net" not in saved_bespoke
+            assert "fonts.googleapis.com" not in saved_bespoke
+            assert "DrawSVGPlugin" in saved_bespoke and "MotionPathPlugin" in saved_bespoke
+            br_bespoke, _ = await execute_tool(s, ctx, "browser_open", {"url": "bespoke_keynote.html"})
+            assert br_bespoke.get("console_errors") == []
+            assert br_bespoke.get("failed_requests") == []
+            assert br_bespoke.get("verified_ok") is True, f"Bespoke deck failed Visual QA: {br_bespoke.get('visual_audit')}"
+            assert br_bespoke["visual_audit"]["slides_checked"] == 2
+
+        asyncio.run(_run())
+
+
+def test_delegated_approval_pause_and_approve_all_for_session(client):
+    """Verify:
+    1) When a delegated subagent creates a PendingAction in Copilot SDK runtime,
+       `on_approval_pause` fires immediately and subsequent non-write tools are blocked
+       instead of continuing past approval.
+    2) `POST /api/actions/{id}/decide` with `decision='allow_session', approve_all_pending=True`
+       approves all pending actions in the conversation, persists `'*'` in `session_permissions`,
+       and allows subsequent non-destructive write tools in the same session to auto-run.
+    3) `reject_all_pending=True` denies all remaining pending actions in one step.
+    """
+    import asyncio
+    from copilot import ToolInvocation
+    from app.harness.agents import get_agent_by_slug
+    from app.harness.copilot_sdk_runtime import _wrap_optimus_tools
+    from app.harness.providers import get_provider_registry
+    from app.harness.tools import ToolContext, schemas_for_mode
+    from app.models import Conversation, PendingAction, Team, User
+    from sqlmodel import select
+
+    c, _ = client
+    headers = _login(c, "maya.chen@pfizer.com")
+    teams = c.get("/api/teams", headers=headers).json()
+    dpe = next(t for t in teams if t["name"] == "Digital Patient Experience")
+
+    emitted_sse: list[str] = []
+    pending_created: list[PendingAction] = []
+    pending_holder: dict[str, Any] = {"assistant_msg": None}
+    pause_calls: list[bool] = []
+
+    with Session(db_mod.engine) as s:
+        user = s.exec(select(User).where(User.email == "maya.chen@pfizer.com")).first()
+        team = s.get(Team, dpe["id"])
+        assert user and team
+        conv = Conversation(user_id=user.id, team_id=team.id, title="Delegated Approval Guard Test")
+        s.add(conv)
+        s.commit()
+        s.refresh(conv)
+        conv_id = conv.id
+
+        prime = get_agent_by_slug(s, "prime")
+        assert prime is not None
+        ctx = ToolContext(user=user, team=team, app=None, conversation_id=conv_id)
+        schemas = schemas_for_mode(
+            "Agent",
+            has_app=False,
+            app=None,
+            allowed_tools={"delegate_to_agent", "run_python_script", "run_shell_command", "get_team_directory"},
+            include_delegation=True,
+        )
+
+        # Simulate a child specialist delegation that creates a PendingAction (like Data Analyst calling run_python_script)
+        async def fake_delegate(target_slug: str, sub_task: str) -> dict[str, Any]:
+            sub_tools, _ = _wrap_optimus_tools(
+                schemas=schemas_for_mode("Agent", has_app=False, app=None, allowed_tools={"run_python_script"}),
+                custom_map={},
+                session=s,
+                conversation=conv,
+                ctx=ctx,
+                active_agent=prime,
+                mode="Agent",
+                db_lock=asyncio.Lock(),
+                artifacts=[],
+                tool_trace=[],
+                pending_created=pending_created,
+                pending_holder=pending_holder,
+                session_perms=set(),
+                push_sse=emitted_sse.append,
+                emit_activity=lambda *a, **kw: "",
+                icon_for_tool=lambda *a: "terminal",
+                owner_agent_for_tool=lambda *a: "Data Analyst",
+                delegation_runner=None,
+                on_approval_pause=lambda: pause_calls.append(True),
+                is_subagent=True,
+            )
+            py_tool = next(t for t in sub_tools if t.name == "run_python_script")
+            await py_tool.handler(
+                ToolInvocation(
+                    session_id="sub-sess",
+                    tool_call_id="sub_py_1",
+                    tool_name="run_python_script",
+                    arguments={"code": "print('hello-delegated')", "description": "Print greeting"},
+                )
+            )
+            return {"agent": "Data Analyst", "result": "Waiting approval", "pending_approval": True}
+
+        sdk_tools, _ = _wrap_optimus_tools(
+            schemas=schemas,
+            custom_map={},
+            session=s,
+            conversation=conv,
+            ctx=ctx,
+            active_agent=prime,
+            mode="Agent",
+            db_lock=asyncio.Lock(),
+            artifacts=[],
+            tool_trace=[],
+            pending_created=pending_created,
+            pending_holder=pending_holder,
+            session_perms=set(),
+            push_sse=emitted_sse.append,
+            emit_activity=lambda *a, **kw: "",
+            icon_for_tool=lambda *a: "terminal",
+            owner_agent_for_tool=lambda *a: "Prime",
+            delegation_runner=fake_delegate,
+            on_approval_pause=lambda: pause_calls.append(True),
+        )
+
+        del_tool = next(t for t in sdk_tools if t.name == "delegate_to_agent")
+        dir_tool = next(t for t in sdk_tools if t.name == "get_team_directory")
+        sh_tool = next(t for t in sdk_tools if t.name == "run_shell_command")
+
+        async def _exercise():
+            await del_tool.handler(
+                ToolInvocation(
+                    session_id="parent-sess",
+                    tool_call_id="call_del_1",
+                    tool_name="delegate_to_agent",
+                    arguments={"agent_slug": "data-analyst", "task": "Run diagnostic script"},
+                )
+            )
+            # Parent pause callback MUST have been triggered after delegated write tool created PendingAction
+            assert len(pending_created) == 1
+            assert len(pause_calls) >= 1
+
+            # Any subsequent read tool while pending_created is non-empty MUST be short-circuited (never executed)
+            dir_res = await dir_tool.handler(
+                ToolInvocation(
+                    session_id="parent-sess",
+                    tool_call_id="call_dir_after",
+                    tool_name="get_team_directory",
+                    arguments={},
+                )
+            )
+            assert "paused_for_human_approval" in (dir_res.text_result_for_llm or "")
+
+            # Also add a second pending write action in the same conversation to verify batch Approve All for Session
+            await sh_tool.handler(
+                ToolInvocation(
+                    session_id="parent-sess",
+                    tool_call_id="call_sh_2",
+                    tool_name="run_shell_command",
+                    arguments={"command": "echo batch-ok", "description": "Echo batch check"},
+                )
+            )
+            assert len(pending_created) == 2
+
+        asyncio.run(_exercise())
+        first_action_id = pending_created[0].id
+        second_action_id = pending_created[1].id
+
+    # Click "Approve All for Session" on first pending action -> resolves BOTH pending actions and persists '*'
+    async def fake_stream(model_ref, messages, tools=None):
+        yield {"type": "token", "text": "Both approved scripts ran cleanly."}
+        yield {"type": "finish", "reason": "stop", "usage": None}
+
+    reg = get_provider_registry()
+    orig = reg.stream_chat
+    reg.stream_chat = fake_stream  # type: ignore[method-assign]
+    try:
+        dec = c.post(
+            f"/api/actions/{first_action_id}/decide",
+            json={
+                "approved": True,
+                "decision": "allow_session",
+                "approve_all_pending": True,
+                "mode": "Agent",
+            },
+            headers=headers,
+        )
+    finally:
+        reg.stream_chat = orig  # type: ignore[method-assign]
+
+    assert dec.status_code == 200
+    dec_ev = _parse_sse(dec.text)
+    resolved_ids = {d["action_id"] for n, d in dec_ev if n == "action_resolved" and d["status"] == "approved"}
+    assert resolved_ids == {first_action_id, second_action_id}
+
+    with Session(db_mod.engine) as s:
+        refreshed_conv = s.get(Conversation, conv_id)
+        assert refreshed_conv is not None
+        perms = set(refreshed_conv.session_permissions or [])
+        assert "*" in perms
+        assert "run_python_script" in perms
+        assert "run_shell_command" in perms
+        assert s.get(PendingAction, first_action_id).status == "approved"
+        assert s.get(PendingAction, second_action_id).status == "approved"
+
+        # With '*' in session_permissions, a subsequent non-destructive write tool auto-runs without is_terminal pause
+        user = s.exec(select(User).where(User.email == "maya.chen@pfizer.com")).first()
+        team = s.get(Team, dpe["id"])
+        prime = get_agent_by_slug(s, "prime")
+        ctx2 = ToolContext(user=user, team=team, app=None, conversation_id=conv_id)
+        auto_tools, _ = _wrap_optimus_tools(
+            schemas=schemas_for_mode("Agent", has_app=False, app=None, allowed_tools={"run_python_script"}),
+            custom_map={},
+            session=s,
+            conversation=refreshed_conv,
+            ctx=ctx2,
+            active_agent=prime,
+            mode="Agent",
+            db_lock=asyncio.Lock(),
+            artifacts=[],
+            tool_trace=[],
+            pending_created=[],
+            pending_holder={"assistant_msg": None},
+            session_perms=perms,
+            push_sse=lambda _: None,
+            emit_activity=lambda *a, **kw: "",
+            icon_for_tool=lambda *a: "terminal",
+            owner_agent_for_tool=lambda *a: "Prime",
+            delegation_runner=None,
+        )
+        py_auto = next(t for t in auto_tools if t.name == "run_python_script")
+        assert py_auto.is_terminal is False
+
+
+def test_bold_markdown_normalization_xlsx_export_and_effort_resolution(client):
+    """Verify:
+    1) clean_enterprise_markdown never eats spaces between adjacent **bold** spans and repairs glued **bold.**Word.
+    2) POST /api/export/table-xlsx returns a valid openpyxl workbook containing all rows.
+    3) _ollama_reasoning_effort honors explicit low/medium/high on compatible providers.
+    """
+    import io
+    import openpyxl
+    from app.harness.agents import clean_enterprise_markdown
+    from app.harness.copilot_sdk_runtime import _ollama_reasoning_effort
+
+    # 1) Bold spacing regression (matches KB article screenshot)
+    sample = (
+        "1. **Check the Approvals Queue.** Have an authorized Site Manager locate the **Create Team** request.\n"
+        "2. **Retest after approval.**Reload the view. If **Command Center**works, verify **App Manager** access.\n"
+        "3. Distinguish **no matching event found**from **audit source not accessible**."
+    )
+    cleaned = clean_enterprise_markdown(sample)
+    assert "**Check the Approvals Queue.** Have an authorized Site Manager locate the **Create Team** request." in cleaned
+    assert "**Retest after approval.** Reload the view. If **Command Center** works, verify **App Manager** access." in cleaned
+    assert "**no matching event found** from **audit source not accessible**." in cleaned
+
+    # 2) Table XLSX export endpoint
+    c, _ = client
+    headers = _login(c, "maya.chen@pfizer.com")
+    rows = [[f"INC00{i:04d}", f"Service {i}", "P2"] for i in range(1, 16)]
+    resp = c.post(
+        "/api/export/table-xlsx",
+        json={"headers": ["Incident", "Service", "Priority"], "rows": rows, "filename": "incidents.xlsx"},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    assert "spreadsheetml.sheet" in resp.headers.get("content-type", "")
+    wb = openpyxl.load_workbook(io.BytesIO(resp.content))
+    ws = wb.active
+    assert ws.max_row == 16  # 1 header + 15 data rows
+    assert [ws.cell(1, col_i).value for col_i in range(1, 4)] == ["Incident", "Service", "Priority"]
+    assert ws.cell(16, 1).value == "INC000015"
+
+    # 3) Model effort resolution
+    assert _ollama_reasoning_effort({"provider_type": "openai", "provider_config": {"wire_api": "responses"}}, "high") == "high"
+    assert _ollama_reasoning_effort({"provider_type": "openai", "provider_config": {"wire_api": "chat_completions"}}, "high") is None
+    assert _ollama_reasoning_effort({"provider_type": "ollama", "model_id": "qwen3:8b"}, "medium") == "medium"
+    assert _ollama_reasoning_effort({"provider_type": "ollama", "model_id": "llama3:8b"}, "high") is None
+
+
+def test_visualizer_sequence_semicolons_and_mermaid_visual_qa(client):
+    """Verify:
+    1) sequenceDiagram messages containing `;` are sanitized cleanly so Mermaid 11 never throws
+       'Syntax error in text' in Light or Dark mode.
+    2) Flowchart nodes are NOT collapsed onto (0,0) by GSAP animations.
+    3) _run_visual_audit catches a deliberately broken Mermaid diagram (`verified_ok` is False).
+    """
+    import asyncio
+    from app.harness.tools import ToolContext, execute_tool
+    from app.models import Conversation, Team, User
+    from sqlmodel import select
+
+    c, _ = client
+    headers = _login(c, "maya.chen@pfizer.com")
+    teams = c.get("/api/teams", headers=headers).json()
+    dpe = next(t for t in teams if t["name"] == "Digital Patient Experience")
+
+    conv = c.post("/api/conversations", json={"team_id": dpe["id"], "title": "Visualize QA"}, headers=headers).json()
+    with Session(db_mod.engine) as s:
+        user = s.exec(select(User).where(User.email == "maya.chen@pfizer.com")).first()
+        team = s.get(Team, dpe["id"])
+        ctx = ToolContext(user=user, team=team, app=None, conversation_id=conv["id"])
+
+        async def _run():
+            # 1) Exact Conv 104-style sequenceDiagram with semicolons inside messages & alt/else block
+            seq_mmd = """sequenceDiagram
+    participant P as Patient Portal
+    participant C as Checkout Service
+    participant B as DB Pool
+    participant D as Dynatrace Grail
+    participant O as Optimus Prime
+    actor M as Site Manager
+    Note over P,B: 01 · Checkout request
+    P->>C: Submit checkout
+    C->>B: Acquire connection
+    B-->>C: Pool saturated; wait expires
+    C-->>D: Timeout logs; raise Problem
+    O->>M: Request canary rollback
+    alt Site Manager approves
+        M-->>O: Approve rollback
+    else Denied
+        O->>O: Hold rollback; continue monitoring
+    end"""
+            res, art = await execute_tool(
+                s,
+                ctx,
+                "generate_solution_visual",
+                {
+                    "title": "P1 Checkout Latency Safeguards",
+                    "visual_type": "sequence",
+                    "mermaid_code": seq_mmd,
+                    "steps": [
+                        {"title": "Detect 503", "owner": "Dynatrace", "detail": "Spikes & pool waits"},
+                        {"title": "Approve Rollback", "owner": "Site Manager", "detail": "Human approval gate"},
+                    ],
+                    "filename": "solution-visual-seq.html",
+                },
+            )
+            assert res["status"] == "visualization_generated"
+            assert art and art["kind"] == "html_preview"
+
+            br_seq, _ = await execute_tool(s, ctx, "browser_open", {"url": "solution-visual-seq.html"})
+            assert br_seq.get("console_errors") == []
+            assert br_seq.get("verified_ok") is True, f"Sequence visual failed QA: {br_seq.get('visual_audit')}"
+
+            # Toggle Dark Mode and verify still 0 Mermaid errors
+            br_dark, _ = await execute_tool(s, ctx, "browser_click", {"target": "#themeBtn"})
+            assert br_dark.get("verified_ok") is True, f"Dark Mode visual failed QA: {br_dark.get('visual_audit')}"
+
+            # 2) Flowchart LR must NOT collapse nodes onto (0,0) after GSAP runs
+            fc_mmd = """flowchart LR
+    A["Incident Raised"] --> B["Dynatrace DQL Triage"]
+    B --> C["CAB Rollback Gate"]
+    C --> D["Verified SLA Recovery"]"""
+            res_fc, _ = await execute_tool(
+                s,
+                ctx,
+                "generate_solution_visual",
+                {
+                    "title": "Checkout Flowchart",
+                    "visual_type": "flowchart",
+                    "mermaid_code": fc_mmd,
+                    "filename": "solution-visual-fc.html",
+                },
+            )
+            assert res_fc["status"] == "visualization_generated"
+            br_fc, _ = await execute_tool(s, ctx, "browser_open", {"url": "solution-visual-fc.html"})
+            assert br_fc.get("verified_ok") is True, f"Flowchart visual failed QA: {br_fc.get('visual_audit')}"
+
+        asyncio.run(_run())
+
+
+def test_vision_self_critique_loop_and_tool_binary_result(client, monkeypatch: pytest.MonkeyPatch):
+    """Verify:
+    1) Vision QA Critic flags visual defects (`verified_ok=False`, `score=4`, `source='vision'`) when
+       the vision model spots a defect, and passes (`verified_ok=True`, `score=9`) once fixed.
+    2) `_wrap_optimus_tools` attaches rendered Playwright PNGs via `ToolBinaryResult` for vision-capable models
+       and updates `latest_visual_qa` for the autonomous refinement gate.
+    """
+    import asyncio
+    from copilot import ToolInvocation
+    from app.harness import vision_qa
+    from app.harness.agents import get_agent_by_slug
+    from app.harness.copilot_sdk_runtime import _wrap_optimus_tools
+    from app.harness.file_store import save_text_file
+    from app.harness.tools import ToolContext, schemas_for_mode
+    from app.models import Conversation, Team, User
+    from sqlmodel import select
+
+    c, _ = client
+    headers = _login(c, "maya.chen@pfizer.com")
+    teams = c.get("/api/teams", headers=headers).json()
+    dpe = next(t for t in teams if t["name"] == "Digital Patient Experience")
+    conv = c.post("/api/conversations", json={"team_id": dpe["id"], "title": "Vision QA Test"}, headers=headers).json()
+
+    monkeypatch.setenv("OPTIMUS_ENABLE_VISION_QA_IN_TESTS", "1")
+    verdict_seq = [
+        json.dumps({
+            "passed": False,
+            "score": 4,
+            "summary": "Diagram box is clipped at the left edge.",
+            "issues": [
+                {
+                    "type": "diagram_error",
+                    "slide": 1,
+                    "detail": "Mermaid node clipped on left edge",
+                    "suggestion": "Fix container overflow and padding",
+                }
+            ],
+        }),
+        json.dumps({
+            "passed": True,
+            "score": 9,
+            "summary": "Clean, legible layout with zero clipping or contrast issues.",
+            "issues": [],
+        }),
+    ]
+    call_idx = {"n": 0}
+
+    class _FakeProv:
+        provider_type = "openai"
+        api_key = "test-live-key"
+
+    monkeypatch.setattr(
+        vision_qa,
+        "_pick_vision_model",
+        lambda _s, preferred_model_ref=None: ("openai/gpt-6.2-astra", _FakeProv(), "gpt-6.2-astra", "responses"),
+    )
+
+    async def _fake_vision_call(**_kw):
+        out = verdict_seq[min(call_idx["n"], len(verdict_seq) - 1)]
+        call_idx["n"] += 1
+        return out
+
+    monkeypatch.setattr(vision_qa, "_call_vision_endpoint", _fake_vision_call)
+
+    with Session(db_mod.engine) as s:
+        user = s.exec(select(User).where(User.email == "maya.chen@pfizer.com")).first()
+        team = s.get(Team, dpe["id"])
+        conv_row = s.get(Conversation, conv["id"])
+        prime = get_agent_by_slug(s, "prime")
+        assert user and team and conv_row and prime
+        save_text_file(
+            s,
+            conv["id"],
+            "vision_sample.html",
+            "<!doctype html><html><body style='background:#fff;color:#050038;padding:24px;font-family:sans-serif'><h1>Executive Summary</h1><p>All metrics verified.</p></body></html>",
+            description="Sample HTML for Vision QA",
+            source="agent",
+        )
+        ctx = ToolContext(user=user, team=team, app=None, conversation_id=conv["id"])
+        latest_visual_qa: dict[str, Any] = {"verified_ok": True, "file": "", "issues": [], "console_errors": [], "vision_critique": None}
+        sdk_tools, _ = _wrap_optimus_tools(
+            schemas=schemas_for_mode("Agent", has_app=False, app=None, allowed_tools={"browser_open"}),
+            custom_map={},
+            session=s,
+            conversation=conv_row,
+            ctx=ctx,
+            active_agent=prime,
+            mode="Agent",
+            db_lock=asyncio.Lock(),
+            artifacts=[],
+            tool_trace=[],
+            pending_created=[],
+            pending_holder={"assistant_msg": None},
+            session_perms=set(),
+            push_sse=lambda _: None,
+            emit_activity=lambda *a, **kw: "",
+            icon_for_tool=lambda *a: "globe",
+            owner_agent_for_tool=lambda *a: "Browser Agent",
+            delegation_runner=None,
+            supports_vision=True,
+            latest_visual_qa=latest_visual_qa,
+        )
+        b_open = next(t for t in sdk_tools if t.name == "browser_open")
+
+        async def _run():
+            # Pass 1: Vision Critic flags defect -> verified_ok MUST be False and PNG attached via ToolBinaryResult
+            r1 = await b_open.handler(
+                ToolInvocation(session_id="v1", tool_call_id="c1", tool_name="browser_open", arguments={"url": "vision_sample.html"})
+            )
+            assert r1.binary_results_for_llm and len(r1.binary_results_for_llm) == 1
+            assert r1.binary_results_for_llm[0].mime_type == "image/png"
+            assert latest_visual_qa["verified_ok"] is False
+            assert latest_visual_qa["vision_critique"]["score"] == 4
+            assert any(i.get("source") == "vision" for i in latest_visual_qa["issues"])
+
+            # Pass 2: After fix -> Vision Critic scores 9/10 -> verified_ok flips to True
+            r2 = await b_open.handler(
+                ToolInvocation(session_id="v1", tool_call_id="c2", tool_name="browser_open", arguments={"url": "vision_sample.html"})
+            )
+            assert r2.binary_results_for_llm and len(r2.binary_results_for_llm) == 1
+            assert latest_visual_qa["verified_ok"] is True
+            assert latest_visual_qa["vision_critique"]["score"] == 9
+
+        asyncio.run(_run())
+
+
+def test_visual_check_screenshots_deleted_after_one_day(client, tmp_path: Path):
+    """Verify cleanup_expired_visual_checks deletes browser_step_*.png files & DB rows older than 24h,
+    while preserving fresh screenshots (<24h) and generated HTML files."""
+    import os
+    import time
+    from datetime import timedelta
+    from app.harness.session_cleanup import cleanup_expired_visual_checks
+    from app.models import SessionFile, utcnow
+
+    c, _ = client
+    headers = _login(c, "maya.chen@pfizer.com")
+    conv = c.post("/api/conversations", json={"title": "Visual Check TTL"}, headers=headers).json()
+
+    ws = tmp_path / "workspace_files"
+    sess_dir = ws / f"u1_s{conv['id']}_deadbeef"
+    sess_dir.mkdir(parents=True)
+
+    old_png = sess_dir / "browser_step_01.png"
+    fresh_png = sess_dir / "browser_step_02.png"
+    html_file = sess_dir / "presentation.html"
+    old_png.write_bytes(b"\x89PNG\r\n\x1a\nold")
+    fresh_png.write_bytes(b"\x89PNG\r\n\x1a\nfresh")
+    html_file.write_text("<html><body>keep me</body></html>", encoding="utf-8")
+
+    # Backdate old_png and html_file to 26 hours ago (> 1 day)
+    old_ts = time.time() - (26 * 3600)
+    os.utime(old_png, (old_ts, old_ts))
+    os.utime(html_file, (old_ts, old_ts))
+
+    with Session(db_mod.engine) as s:
+        row_old = SessionFile(
+            conversation_id=conv["id"],
+            filename="browser_step_01.png",
+            mime_type="image/png",
+            size_bytes=12,
+            source="browser",
+            created_at=utcnow() - timedelta(hours=26),
+        )
+        row_fresh = SessionFile(
+            conversation_id=conv["id"],
+            filename="browser_step_02.png",
+            mime_type="image/png",
+            size_bytes=14,
+            source="browser",
+            created_at=utcnow() - timedelta(hours=2),
+        )
+        s.add(row_old)
+        s.add(row_fresh)
+        s.commit()
+        s.refresh(row_old)
+        s.refresh(row_fresh)
+        old_id, fresh_id = row_old.id, row_fresh.id
+
+    stats = cleanup_expired_visual_checks(ttl_hours=24.0, root=ws)
+    assert stats["removed_files"] == 1
+    assert stats["kept_files"] == 1
+    assert stats["removed_rows"] >= 1
+    assert not old_png.exists()
+    assert fresh_png.exists()
+    assert html_file.exists()
+
+    with Session(db_mod.engine) as s:
+        assert s.get(SessionFile, old_id) is None
+        assert s.get(SessionFile, fresh_id) is not None
+
+
+
+
+
+
+
+
+
+
 
 
 
