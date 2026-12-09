@@ -12,6 +12,7 @@ import { createPortal } from "react-dom";
 import useSWR from "swr";
 import { apiGet, formatBytes } from "../api";
 import { emitMascotBlur, emitMascotReading } from "../lib/mascotBus";
+import { ensureDesktopNotificationPermission } from "../lib/notifications";
 import { emitOpenSkillHelp, onComposerInsert } from "../lib/skillBus";
 import type {
   AgentDefinition,
@@ -25,21 +26,24 @@ import type {
 } from "../types";
 import { Icon, type Glyph } from "./Icons";
 
-const MODE_META: Record<CopilotMode, { label: string; optionLabel: string; hint: string }> = {
+const MODE_META: Record<CopilotMode, { label: string; optionLabel: string; hint: string; icon: Glyph }> = {
   Ask: {
     label: "Ask",
     optionLabel: "Ask — Read-only Q&A",
     hint: "Read-only tools + concise answers",
+    icon: "chat",
   },
   Plan: {
     label: "Plan",
     optionLabel: "Plan — Structured blueprint",
     hint: "Read-only tools + structured execution plan",
+    icon: "book",
   },
   Agent: {
     label: "Agent",
     optionLabel: "Agent — Full autonomous tools",
     hint: "Full orchestrator: multi-agent tools, DQL, files, browser, and approval-gated actions",
+    icon: "sparkle",
   },
 };
 
@@ -49,6 +53,13 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   medium: "Med",
   high: "High",
 };
+
+function shortPillLabel(raw: string, maxChars = 4): string {
+  const cleaned = (raw || "").trim();
+  if (!cleaned) return "";
+  const alnum = cleaned.replace(/[^A-Za-z0-9]/g, "");
+  return (alnum || cleaned).slice(0, maxChars);
+}
 
 function inferModelContextLimit(modelRef: string): number {
   const lower = (modelRef || "").toLowerCase();
@@ -305,7 +316,8 @@ export function Composer({
   }, [slashMatch, allCommands]);
 
   const slashOpen = Boolean(
-    slashMatch &&
+    isFocused &&
+      slashMatch &&
       allCommands.length > 0 &&
       filteredCommands.length > 0 &&
       slashDismissedFor !== value,
@@ -359,12 +371,22 @@ export function Composer({
         maxHeight,
       });
     }
+    function onDocDown(e: MouseEvent) {
+      const target = e.target as Node;
+      if (formRef.current?.contains(target) || listRef.current?.closest(".slash-popover")?.contains(target)) {
+        return;
+      }
+      setSlashDismissedFor(value);
+      setIsFocused(false);
+    }
     updatePos();
     window.addEventListener("resize", updatePos);
     window.addEventListener("scroll", updatePos, true);
+    document.addEventListener("mousedown", onDocDown);
     return () => {
       window.removeEventListener("resize", updatePos);
       window.removeEventListener("scroll", updatePos, true);
+      document.removeEventListener("mousedown", onDocDown);
     };
   }, [slashOpen, compact, value, filteredCommands.length]);
 
@@ -491,9 +513,11 @@ export function Composer({
         )
       : null;
 
+  const [gateInputVal, setGateInputVal] = useState("");
   const effectiveAgentSlug = lockAgent ?? agentSlug;
   const activeAgent = agents.find((a) => a.slug === effectiveAgentSlug);
   const inbuiltAgents = agents.filter((a) => a.kind === "inbuilt");
+  const workflowAgents = agents.filter((a) => a.kind === "workflow");
   const customAgents = agents.filter((a) => a.kind === "custom");
   const activeAgentLabel = effectiveAgentSlug === "prime" ? "Prime" : activeAgent?.name ?? "Prime";
   void model;
@@ -559,6 +583,7 @@ export function Composer({
 
   function triggerSlashButton() {
     setSlashDismissedFor(null);
+    setIsFocused(true);
     const next = value.trim() ? `${value.trimEnd()} /` : "/";
     onChange(next);
     window.setTimeout(() => {
@@ -584,6 +609,7 @@ export function Composer({
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    void ensureDesktopNotificationPermission(false);
     submitCurrent();
   }
 
@@ -822,16 +848,38 @@ export function Composer({
             <pre className="composer-approval-preview">{primaryPayloadPreview}</pre>
           ) : null}
 
+          {primaryPending.tool === "workflow_gate" &&
+          String((primaryPending.arguments as Record<string, unknown> | undefined)?.gate_mode || "") === "input" ? (
+            <div style={{ margin: "6px 0 8px" }}>
+              <input
+                className="input"
+                style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                value={gateInputVal}
+                onChange={(e) => setGateInputVal(e.target.value)}
+                placeholder={String(
+                  (primaryPending.arguments as Record<string, unknown> | undefined)?.input_placeholder ||
+                    "Enter input value to pass to the next workflow step…",
+                )}
+              />
+            </div>
+          ) : null}
+
           <div className="composer-approval-actions">
             <button
               type="button"
               className="btn-approval-quick"
               disabled={streaming}
-              onClick={() => onDecideAction(primaryPending.id, "allow_once", "")}
+              onClick={() => {
+                const cmt = primaryPending.tool === "workflow_gate" ? gateInputVal.trim() : "";
+                setGateInputVal("");
+                onDecideAction(primaryPending.id, "allow_once", cmt);
+              }}
               title="Approve this single action and resume immediately"
             >
               <Icon name="check" size={13} />
-              <span>Quick Approve</span>
+              <span>
+                {primaryPending.tool === "workflow_gate" ? "Approve & Continue" : "Quick Approve"}
+              </span>
             </button>
             <button
               type="button"
@@ -1020,34 +1068,43 @@ export function Composer({
 
       <div className="composer-tools">
         <div className="composer-left">
-          {/* FIRST selector: Locked ★ Prime badge on Home, or full Agent Selector in Command Center */}
+          {/* FIRST selector: Locked ★ Prim badge on Home, or full Agent Selector (Inbuilt + Custom) in App Command Center */}
           {lockAgent === "prime" ? (
             <span
               className="model-pill-select agent-pill-select is-prime agent-pill-locked"
-              title="Homepage Copilot routes exclusively through Prime Orchestrator"
+              title="Prime (Master Orchestrator — delegates across all Inbuilt & Custom agents)"
             >
               <Icon name="star" size={12} />
-              <span className="pill-select-value">Prime</span>
+              <span className="pill-select-value">{shortPillLabel("Prime", 5)}</span>
             </span>
           ) : (
             <label
               className={`model-pill-select agent-pill-select${effectiveAgentSlug === "prime" ? " is-prime" : ""}`}
-              title={activeAgent?.description || "Select Orchestrator or Specialist Agent"}
+              title={`${activeAgentLabel}${activeAgent?.description ? ` — ${activeAgent.description}` : ""}`}
             >
               <Icon name={effectiveAgentSlug === "prime" ? "star" : agentGlyph(activeAgent?.icon)} size={12} />
-              <span className="pill-select-value">{activeAgentLabel}</span>
-              <Icon name="chevron" size={11} className="pill-select-caret" />
+              <span className="pill-select-value">{shortPillLabel(activeAgentLabel, 5)}</span>
+              <Icon name="chevron" size={10} className="pill-select-caret" />
               <select
                 value={effectiveAgentSlug}
                 onChange={(e) => onAgentSlug?.(e.target.value)}
                 aria-label="Select agent"
               >
-                <option value="prime">Prime</option>
+                <option value="prime">Prime (Orchestrator)</option>
                 {inbuiltAgents.length > 0 ? (
                   <optgroup label="Inbuilt Agents">
                     {inbuiltAgents.map((a) => (
                       <option key={a.slug} value={a.slug}>
                         {a.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null}
+                {workflowAgents.length > 0 ? (
+                  <optgroup label="Workflows (Flow)">
+                    {workflowAgents.map((a) => (
+                      <option key={a.slug} value={a.slug}>
+                        [Flow] {a.name}
                       </option>
                     ))}
                   </optgroup>
@@ -1067,9 +1124,10 @@ export function Composer({
 
           <label
             className={`model-pill-select composer-mode-select${mode === "Agent" ? " is-agent" : ""}`}
-            title={`Mode: ${MODE_META[mode].hint}`}
+            title={`Mode: ${MODE_META[mode].label} — ${MODE_META[mode].hint}`}
           >
-            <span className="pill-select-value">{MODE_META[mode].label}</span>
+            <Icon name={MODE_META[mode].icon} size={11} />
+            <span className="pill-select-value">{shortPillLabel(MODE_META[mode].label, 5)}</span>
             <Icon name="chevron" size={10} className="pill-select-caret" />
             <select
               value={mode}
@@ -1089,13 +1147,13 @@ export function Composer({
               className="model-pill-select composer-model-select"
               title={
                 effectiveModelValue === "auto"
-                  ? "Auto: smart model routing by task (presentations, PDFs, vision, code)"
-                  : `${activeModelObj?.provider_label || "Model"} · ${activeModelLabel}`
+                  ? "Model: Auto (smart routing by task)"
+                  : `Model: ${activeModelObj?.provider_label || "Provider"} · ${activeModelLabel}`
               }
             >
               <Icon name="cpu" size={12} />
-              <span className="pill-select-value">{activeModelLabel}</span>
-              <Icon name="chevron" size={11} className="pill-select-caret" />
+              <span className="pill-select-value">{shortPillLabel(activeModelLabel)}</span>
+              <Icon name="chevron" size={10} className="pill-select-caret" />
               <select
                 value={effectiveModelValue}
                 onChange={(e) => onModel(e.target.value)}
@@ -1121,7 +1179,7 @@ export function Composer({
               title={`Reasoning effort: ${EFFORT_LABELS[effort]} (controls depth vs speed)`}
             >
               <Icon name="sliders" size={11} />
-              <span className="pill-select-value">{EFFORT_LABELS[effort]}</span>
+              <span className="pill-select-value">{shortPillLabel(EFFORT_LABELS[effort])}</span>
               <Icon name="chevron" size={10} className="pill-select-caret" />
               <select
                 value={effort}
@@ -1159,7 +1217,7 @@ export function Composer({
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={ctxPercent}
-            title={`Context window: ${ctxPercent}% (${formatCompactTokens(totalCtxTokens)} / ${formatCompactTokens(effectiveCtxLimit)} est. tokens)`}
+            title={`Context window: ${ctxPercent}% (${formatCompactTokens(totalCtxTokens)} / ${formatCompactTokens(effectiveCtxLimit)} est. tokens). When full, older turns are automatically summarized or trimmed to fit the model limit — start a New Chat anytime for a fresh context.`}
           >
             <svg width="20" height="20" viewBox="0 0 22 22" aria-hidden="true">
               <circle className="ctx-donut-track" cx="11" cy="11" r={donutRadius} />

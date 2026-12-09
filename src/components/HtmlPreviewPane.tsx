@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { getToken } from "../api";
 import type { BrowserFrameData, SessionFile } from "../types";
 import { Icon } from "./Icons";
+import { ShareResourceModal } from "./ShareResourceModal";
 
 type PaneTab = "live" | "source";
 
@@ -39,6 +40,7 @@ export function HtmlPreviewPane({
   const [loadErr, setLoadErr] = useState("");
   const [copied, setCopied] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [shareOpen, setShareOpen] = useState(false);
 
   // Order files so the final deliverable copy is always first (and selected by default),
   // while scratch/check HTML files stay accessible in the dropdown below it.
@@ -256,6 +258,15 @@ export function HtmlPreviewPane({
             type="button"
             className="btn btn-secondary btn-sm"
             style={{ height: 28, padding: "0 10px", fontSize: 11.5 }}
+            onClick={() => setShareOpen(true)}
+            title="Share with a teammate, whole team, or globally in Library"
+          >
+            <Icon name="share" size={12} /> Share
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ height: 28, padding: "0 10px", fontSize: 11.5 }}
             onClick={() => void handleDownload()}
             title="Download standalone single-file HTML dashboard"
           >
@@ -360,7 +371,17 @@ export function HtmlPreviewPane({
   );
 
   if (fullscreen && typeof document !== "undefined") {
-    return createPortal(paneContent, document.body);
+    return (
+      <>
+        {createPortal(paneContent, document.body)}
+        <ShareResourceModal open={shareOpen} onClose={() => setShareOpen(false)} file={activeFile} />
+      </>
+    );
   }
-  return paneContent;
+  return (
+    <>
+      {paneContent}
+      <ShareResourceModal open={shareOpen} onClose={() => setShareOpen(false)} file={activeFile} />
+    </>
+  );
 }

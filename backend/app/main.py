@@ -12,7 +12,7 @@ from .db import engine, init_db
 from .harness.copilot_sdk_runtime import ensure_copilot_client, get_copilot_sdk_status, stop_copilot_client
 from .harness.session_cleanup import session_cleanup_loop
 from .integrations.registry import get_itsm, get_observability
-from .routers import admin, agents, apps, auth, chat, connectors, providers, skills, teams, vault
+from .routers import admin, agents, apps, auth, chat, connectors, library, providers, skills, teams, vault
 from .seed import seed
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ def create_app() -> FastAPI:
     app.include_router(vault.router)
     app.include_router(connectors.router)
     app.include_router(chat.router)
+    app.include_router(library.router)
 
     @app.get("/api/health")
     async def health() -> dict:

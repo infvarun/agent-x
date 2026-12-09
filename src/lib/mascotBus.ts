@@ -12,6 +12,8 @@
  * (e.g. "I am working on it!", "Please Approve", "Completed working!") that auto-dismisses in 8s.
  */
 
+import { notifyIfUnfocused } from "./notifications";
+
 export type MascotMood = "idle" | "reading" | "working" | "happy";
 export type MascotBubbleTone = "info" | "working" | "approval" | "success" | "error";
 
@@ -88,6 +90,11 @@ export function emitMascotStatus(
   bubbleSeq += 1;
   state.bubble = { id: bubbleSeq, text: trimmed, tone };
   notify();
+  if (tone === "approval") {
+    notifyIfUnfocused("Optimus Prime · Approval Required", trimmed, "optimus-approval");
+  } else if (tone === "error") {
+    notifyIfUnfocused("Optimus Prime · Attention Needed", trimmed, "optimus-error");
+  }
   if (bubbleTimer !== null) window.clearTimeout(bubbleTimer);
   bubbleTimer = window.setTimeout(() => {
     bubbleTimer = null;
@@ -207,6 +214,11 @@ export function setMascotWorking(sourceId: string, working: boolean) {
       notify();
     } else {
       emitMascotStatus("Completed working!", "success", 8000);
+      notifyIfUnfocused(
+        "Optimus Prime · Completed",
+        "Prime has finished working on your task. Click to view the result.",
+        "optimus-complete",
+      );
     }
     if (happyTimer !== null) window.clearTimeout(happyTimer);
     happyTimer = window.setTimeout(() => {

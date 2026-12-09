@@ -254,8 +254,8 @@ export function TeamSetupView({
   return (
     <main className="setup-page">
       <div className="onboard-toolbar" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-        <button type="button" className="btn btn-ghost" onClick={onBack}>
-          <Icon name="back" size={16} /> Back
+        <button type="button" className="btn-back" onClick={onBack}>
+          <Icon name="back" size={14} /> Back
         </button>
         <div className="pill-tabs">
           <button

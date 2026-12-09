@@ -7,11 +7,13 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
-from ..auth import get_current_user
+from ..auth import get_current_user, is_admin_user
 from ..db import engine, get_session
+from ..harness.agents import get_agent_by_slug
 from ..harness.file_store import ensure_session_workspace, get_session_file_path, list_session_files, save_bytes_file
 from ..harness.runtime import stream_action_decision, stream_user_turn
 from ..harness.session_memory import read_session_memory
+from ..harness.workflow_runtime import stream_workflow_resume, stream_workflow_turn
 from ..models import AuditLog, Conversation, Message, PendingAction, SessionFile, TeamApplication, TeamMember, User, iso_utc
 
 router = APIRouter(prefix="/api", tags=["chat"])
@@ -43,6 +45,7 @@ class SendMessageRequest(BaseModel):
     environment: str = "Production"
     attachment_ids: list[int] = []
     reasoning_effort: str | None = None
+    studio_test: bool = False
 
 
 class DecideActionRequest(BaseModel):
@@ -53,6 +56,7 @@ class DecideActionRequest(BaseModel):
     mode: str = "Agent"
     agent_slug: str = "prime"
     reasoning_effort: str | None = None
+    studio_test: bool = False
     approve_all_pending: bool = False
     reject_all_pending: bool = False
 
@@ -399,6 +403,26 @@ async def send_message(
             live_user = s.get(User, user_id)
             if not live_conv or not live_user:
                 return
+            requested_slug = (body.agent_slug or "prime").strip().lower()
+            target_ag = get_agent_by_slug(s, requested_slug) if requested_slug != "prime" else None
+            if target_ag and target_ag.kind == "workflow":
+                async for chunk in stream_workflow_turn(
+                    s,
+                    live_conv,
+                    live_user,
+                    target_ag,
+                    prompt=prompt_text,
+                    model_ref=body.model,
+                    environment=body.environment,
+                ):
+                    yield chunk
+                return
+
+            effective_agent_slug = (
+                (body.agent_slug or "prime")
+                if (live_conv.team_app_id is not None or body.studio_test or (target_ag and target_ag.kind == "custom"))
+                else "prime"
+            )
             async for chunk in stream_user_turn(
                 s,
                 live_conv,
@@ -406,7 +430,7 @@ async def send_message(
                 prompt=prompt_text,
                 model_ref=body.model,
                 mode=mode,
-                agent_slug=body.agent_slug or "prime",
+                agent_slug=effective_agent_slug,
                 incident_number=body.incident_number,
                 environment=body.environment,
                 attachment_ids=attachment_ids,
@@ -461,6 +485,24 @@ async def decide_action(
             live_user = s.get(User, user_id)
             if not live_action or not live_user:
                 return
+            if live_action.tool == "workflow_gate":
+                async for chunk in stream_workflow_resume(
+                    s,
+                    live_action,
+                    live_user,
+                    approved=decision != "reject",
+                    comment=body.comment,
+                    model_ref=body.model,
+                ):
+                    yield chunk
+                return
+
+            live_conv_act = s.get(Conversation, live_action.conversation_id)
+            effective_agent_slug = (
+                (body.agent_slug or "prime")
+                if (live_conv_act and live_conv_act.team_app_id is not None)
+                else "prime"
+            )
             async for chunk in stream_action_decision(
                 s,
                 live_action,
@@ -470,7 +512,7 @@ async def decide_action(
                 comment=body.comment,
                 model_ref=body.model,
                 mode=body.mode,
-                agent_slug=body.agent_slug or "prime",
+                agent_slug=effective_agent_slug,
                 reasoning_effort=body.reasoning_effort,
                 approve_all_pending=bool(body.approve_all_pending),
                 reject_all_pending=bool(body.reject_all_pending),
@@ -612,15 +654,49 @@ def get_usage(
 
 @router.get("/audit")
 def list_audit(
-    limit: int = Query(default=40, le=200),
-    _: User = Depends(get_current_user),
+    limit: int = Query(default=60, le=200),
+    scope: str = Query(default="auto"),  # auto | mine | team | all
+    user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ) -> list[dict]:
-    rows = session.exec(select(AuditLog).order_by(col(AuditLog.created_at).desc()).limit(limit)).all()
+    admin_flag = is_admin_user(user)
+    lead_memberships = session.exec(
+        select(TeamMember).where(
+            TeamMember.user_id == user.id,
+            TeamMember.role == "lead",
+            TeamMember.approval_status == "approved",
+        )
+    ).all()
+    lead_team_ids = [m.team_id for m in lead_memberships]
+
+    eff_scope = (scope or "auto").strip().lower()
+    if eff_scope == "auto":
+        eff_scope = "all" if admin_flag else ("team" if lead_team_ids else "mine")
+
+    stmt = select(AuditLog).order_by(col(AuditLog.created_at).desc())
+    if eff_scope == "all":
+        if not admin_flag:
+            raise HTTPException(status_code=403, detail="Platform-wide audit log is restricted to Admins.")
+    elif eff_scope == "team" and lead_team_ids:
+        team_user_ids = {user.id}
+        members = session.exec(
+            select(TeamMember).where(
+                col(TeamMember.team_id).in_(lead_team_ids),
+                TeamMember.approval_status == "approved",
+            )
+        ).all()
+        for m in members:
+            team_user_ids.add(m.user_id)
+        stmt = stmt.where(col(AuditLog.user_id).in_(list(team_user_ids)))
+    else:
+        stmt = stmt.where(AuditLog.user_id == user.id)
+
+    rows = session.exec(stmt.limit(limit)).all()
     users = {u.id: u.name for u in session.exec(select(User)).all()}
     return [
         {
             "id": r.id,
+            "user_id": r.user_id,
             "user": users.get(r.user_id, "System"),
             "action": r.action,
             "target": r.target,

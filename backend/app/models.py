@@ -99,11 +99,12 @@ class ApprovalRequest(SQLModel, table=True):
 
     __tablename__ = "approvalrequest"
     id: int | None = Field(default=None, primary_key=True)
-    request_type: str = Field(index=True)  # team_create | team_join | app_onboard
+    request_type: str = Field(index=True)  # team_create | team_join | app_onboard | agent_global
     status: str = Field(default="pending", index=True)  # pending | approved | rejected
     requester_user_id: int = Field(foreign_key="user.id", index=True)
     team_id: int | None = Field(default=None, foreign_key="team.id", index=True)
     team_app_id: int | None = Field(default=None, foreign_key="teamapplication.id", index=True)
+    agent_id: int | None = Field(default=None, foreign_key="agentdefinition.id", index=True)
     target_label: str = ""
     note: str = ""
     decision_note: str = ""
@@ -198,6 +199,70 @@ class AgentDefinition(SQLModel, table=True):
     skills: list[str] = Field(default_factory=list, sa_column=Column(JSON))
     scope_team_id: int | None = Field(default=None, foreign_key="team.id", index=True)
     scope_app_id: int | None = Field(default=None, foreign_key="teamapplication.id", index=True)
+    visibility: str = Field(default="global", index=True)  # private | team | global
+    approval_status: str = Field(default="approved", index=True)  # approved | pending | rejected
+    created_by_user_id: int | None = Field(default=None, foreign_key="user.id", index=True)
+    canvas_config: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class WorkflowRun(SQLModel, table=True):
+    """Durable execution record for a multi-step Agent Studio workflow (supports pause/resume & replay)."""
+
+    __tablename__ = "workflowrun"
+    id: int | None = Field(default=None, primary_key=True)
+    workflow_agent_id: int = Field(foreign_key="agentdefinition.id", index=True)
+    workflow_slug: str = Field(default="", index=True)
+    conversation_id: int = Field(foreign_key="conversation.id", index=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    status: str = Field(default="running", index=True)  # running | waiting_approval | completed | failed | rejected
+    prompt: str = ""
+    paused_node_id: str = ""
+    state_json: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    final_output: str = ""
+    duration_ms: int = 0
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class WorkflowStepRun(SQLModel, table=True):
+    """Per-node execution trace row for a WorkflowRun (enables Step I/O Inspector & Run History)."""
+
+    __tablename__ = "workflowsteprun"
+    id: int | None = Field(default=None, primary_key=True)
+    run_id: int = Field(foreign_key="workflowrun.id", index=True)
+    node_id: str = Field(index=True)
+    node_type: str = ""
+    label: str = ""
+    status: str = Field(default="running")  # running | done | approval | skipped | error | rejected
+    input_preview: str = ""
+    output_text: str = ""
+    branch_taken: str = ""
+    duration_ms: int = 0
+    meta: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class SharedResource(SQLModel, table=True):
+    """Durable shared HTML presentation, visualization, dashboard, or file in the Library."""
+
+    __tablename__ = "sharedresource"
+    id: int | None = Field(default=None, primary_key=True)
+    owner_user_id: int = Field(foreign_key="user.id", index=True)
+    conversation_id: int | None = Field(default=None, foreign_key="conversation.id", index=True)
+    session_file_id: int | None = Field(default=None, index=True)
+    title: str
+    filename: str
+    mime_type: str = "text/html; charset=utf-8"
+    resource_type: str = Field(default="html", index=True)  # presentation | visualization | dashboard | html | file
+    visibility: str = Field(default="user", index=True)  # user | team | global
+    shared_with_user_id: int | None = Field(default=None, foreign_key="user.id", index=True)
+    shared_with_team_id: int | None = Field(default=None, foreign_key="team.id", index=True)
+    storage_filename: str = ""
+    note: str = ""
+    size_bytes: int = 0
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 

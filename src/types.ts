@@ -464,7 +464,7 @@ export interface AgentDefinition {
   role: string;
   description: string;
   icon: string;
-  kind: "orchestrator" | "inbuilt" | "custom";
+  kind: "orchestrator" | "inbuilt" | "custom" | "workflow";
   enabled: boolean;
   default_model: string;
   system_prompt: string;
@@ -472,8 +472,57 @@ export interface AgentDefinition {
   skills: string[];
   scope_team_id: number | null;
   scope_app_id: number | null;
+  visibility?: "private" | "team" | "global";
+  approval_status?: "approved" | "pending" | "rejected";
+  created_by_user_id?: number | null;
+  canvas_config?: AgentCanvasConfig;
   is_inbuilt: boolean;
   updated_at?: string;
+}
+
+export interface SharedPersonBrief {
+  id: number;
+  name: string;
+  first_name: string;
+  email: string;
+  network_id?: string;
+}
+
+export interface SharedResourceItem {
+  id: number;
+  title: string;
+  filename: string;
+  mime_type: string;
+  resource_type: "presentation" | "visualization" | "dashboard" | "html" | "file" | string;
+  visibility: "user" | "team" | "global";
+  shared_with_user_id: number | null;
+  shared_with_team_id: number | null;
+  shared_with_team_name?: string | null;
+  shared_with_label: string;
+  shared_with_people?: SharedPersonBrief[];
+  owner: SharedPersonBrief | null;
+  note: string;
+  size_bytes: number;
+  preview_url: string;
+  download_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LibraryResponse {
+  tab: "shared_by_me" | "shared_with_me" | "global" | string;
+  total: number;
+  counts: {
+    shared_by_me: number;
+    shared_with_me: number;
+    global: number;
+  };
+  items: SharedResourceItem[];
+}
+
+export interface ShareRecipientsPayload {
+  users: { id: number; name: string; email: string; network_id?: string }[];
+  teams: { id: number; name: string; my_role: string }[];
 }
 
 export interface AgentCatalog {
@@ -686,6 +735,18 @@ export interface ChatMessage {
     todo?: TodoPlanState | null;
     artifact?: Artifact;
     approved_by?: string;
+    workflow_run?: {
+      run_id?: number;
+      status?: string;
+      duration_ms?: number;
+      steps?: {
+        node_id: string;
+        label: string;
+        status: string;
+        duration_ms?: number;
+        branch_taken?: string;
+      }[];
+    };
   };
   created_at: string;
 }
@@ -741,11 +802,12 @@ export interface FeatureFlagItem {
 
 export interface ApprovalRequestItem {
   id: number;
-  request_type: "team_create" | "team_join" | "app_onboard";
+  request_type: "team_create" | "team_join" | "app_onboard" | "agent_global";
   status: "pending" | "approved" | "rejected";
   target_label: string;
   team_id: number | null;
   team_app_id: number | null;
+  agent_id?: number | null;
   note: string;
   decision_note: string;
   requester: {
@@ -756,6 +818,7 @@ export interface ApprovalRequestItem {
   } | null;
   team?: { id: number; name: string; approval_status: string } | null;
   app?: { id: number; name: string; number: string; approval_status: string } | null;
+  agent?: { id: number; slug: string; name: string; visibility: string; approval_status: string } | null;
   decided_by: {
     id: number;
     name: string;
@@ -847,4 +910,243 @@ export interface SlashSkillCommand {
 export interface SlashCommandsPayload {
   commands: SlashSkillCommand[];
   composer_hints: string[];
+}
+
+export interface GuardrailsPolicy {
+  enabled: boolean;
+  mode: "strict" | "standard" | "monitor";
+  use_llm_classifier: boolean;
+  classifier_model: string;
+  block_off_topic: boolean;
+  block_unsafe_nsfw: boolean;
+  block_prompt_injection: boolean;
+  block_pii_secrets: boolean;
+  allowed_topics: string[];
+  blocked_topics: string[];
+  custom_blocked_keywords: string[];
+  custom_allowed_keywords: string[];
+  refusal_message: string;
+}
+
+export interface GuardrailsEventItem {
+  id: number;
+  action: "guardrail.blocked" | "guardrail.monitored" | string;
+  user: string;
+  user_email: string;
+  category: string;
+  detail: {
+    stage?: string;
+    mode?: string;
+    reason?: string;
+    prompt_preview?: string;
+    conversation_id?: number;
+  };
+  created_at: string;
+}
+
+export interface GuardrailsAdminPayload {
+  policy: GuardrailsPolicy;
+  stats: {
+    blocked_count: number;
+    monitored_count: number;
+  };
+  recent_events: GuardrailsEventItem[];
+}
+
+export interface AgentCanvasKnowledgeItem {
+  id: string;
+  label: string;
+  note: string;
+}
+
+export type BrowserStepAction =
+  | "navigate"
+  | "click"
+  | "type"
+  | "wait"
+  | "scroll"
+  | "extract"
+  | "assert_text"
+  | "download"
+  | "screenshot";
+
+export interface BrowserScriptStep {
+  id: string;
+  action: BrowserStepAction;
+  target: string;
+  value: string;
+  note: string;
+}
+
+export interface BrowserNavigationScript {
+  name: string;
+  language: "python" | "typescript";
+  steps: BrowserScriptStep[];
+  playwright_code: string;
+  last_tested_ok?: boolean;
+  last_tested_at?: string;
+}
+
+export interface AgentCanvasCapabilityConfig {
+  // ServiceNow Read Only
+  list_queue_tickets?: boolean;
+  queues?: string[];
+  ticket_types?: ("incidents" | "changes" | "requests")[];
+  fetch_incident_detail?: boolean;
+  incident_input_source?: "prompt" | "approval_prompt" | "csv";
+  csv_column?: string;
+  // ServiceNow Write
+  write_actions?: ("work_note" | "update_incident" | "create_incident" | "create_change")[];
+  require_approval_note?: boolean;
+  default_queue?: string;
+  // DB Read Only
+  db_dialect?: "auto" | "postgres" | "oracle" | "mssql" | "snowflake";
+  allowed_tables?: string[];
+  sql_input_source?: "prompt" | "approval_prompt" | "csv";
+  max_rows?: number;
+  // Dynatrace Fetch Logs & Problems
+  dt_targets?: ("problems" | "logs" | "metrics")[];
+  dt_timeframe?: "30m" | "2h" | "24h" | "7d";
+  dt_log_level?: "error_warn" | "error_only" | "all";
+  dt_entities?: string[];
+  // NAS Logs
+  nas_paths?: string[];
+  nas_mode?: "tail_errors" | "search_prompt" | "uploaded_archive";
+  nas_max_lines?: number;
+  // Teams Webhook
+  teams_channel?: string;
+  teams_webhook_alias?: string;
+  teams_format?: "adaptive_card" | "compact_alert" | "full_digest";
+  teams_trigger?: "approval" | "p1_only" | "always";
+  // Browser
+  browser_url_source?: "prompt" | "fixed_urls" | "approval_prompt";
+  browser_urls?: string[];
+  browser_actions?: ("extract" | "screenshot" | "navigate")[];
+  browser_script?: BrowserNavigationScript;
+  // HTML Presentation / Presentation / Visuals / Python
+  pres_source?: "prompt_findings" | "uploaded_file" | "approval_prompt";
+  pres_slides?: "5-8" | "8-12" | "custom";
+  pres_theme?: "pfizer_light" | "executive_dark" | "toggle";
+  pres_audience?: "executive" | "cab_review" | "engineering";
+  pres_sections?: string[];
+  visual_type?: "dashboard" | "architecture" | "sequence" | "infographic";
+  visual_data_source?: "live_tools" | "uploaded_file" | "prompt";
+  visual_verify?: boolean;
+  py_tasks?: ("profiling" | "anomaly" | "csv_export")[];
+  py_allow_venv_install?: boolean;
+}
+
+export type WorkflowNodeType =
+  | "trigger"
+  | "connector"
+  | "tool"
+  | "agent"
+  | "condition"
+  | "approval"
+  | "parallel"
+  | "merge"
+  | "output";
+
+export interface WorkflowNodeData extends Record<string, unknown> {
+  label: string;
+  trigger_type?: "prompt" | "app_context" | "csv_batch" | "slash";
+  slash_command?: string;
+  capability_id?: string;
+  capability_config?: AgentCanvasCapabilityConfig;
+  agent_slug?: string;
+  instructions?: string;
+  model?: string;
+  condition_mode?: "rule" | "ai";
+  source_var?: string;
+  operator?: "priority_p1" | "contains" | "not_contains" | "equals" | "gt" | "lt" | "regex";
+  expected_value?: string;
+  ai_question?: string;
+  gate_mode?: "approval" | "input";
+  prompt_question?: string;
+  input_placeholder?: string;
+  output_format?: string;
+}
+
+export interface WorkflowNodeDef {
+  id: string;
+  type: WorkflowNodeType;
+  position: { x: number; y: number };
+  data: WorkflowNodeData;
+}
+
+export interface WorkflowEdgeDef {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: string;
+  targetHandle?: string;
+  label?: string;
+}
+
+export interface WorkflowGraphDef {
+  nodes: WorkflowNodeDef[];
+  edges: WorkflowEdgeDef[];
+}
+
+export interface WorkflowStepRunItem {
+  id?: number;
+  node_id: string;
+  node_type: string;
+  label: string;
+  status: "running" | "done" | "approval" | "skipped" | "error" | "rejected" | string;
+  input_preview?: string;
+  output_text?: string;
+  branch_taken?: string;
+  duration_ms: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface WorkflowRunItem {
+  id: number;
+  workflow_agent_id: number;
+  workflow_slug: string;
+  conversation_id: number;
+  status: string;
+  prompt: string;
+  paused_node_id?: string;
+  final_output: string;
+  duration_ms: number;
+  created_at: string;
+  updated_at: string;
+  steps: WorkflowStepRunItem[];
+}
+
+export interface AgentCanvasConfig {
+  sub_agents?: string[];
+  knowledge?: AgentCanvasKnowledgeItem[];
+  guardrails?: string[];
+  output_format?: string;
+  node_positions?: Record<string, { x: number; y: number }>;
+  friendly_capabilities?: string[];
+  capability_configs?: Record<string, AgentCanvasCapabilityConfig>;
+  workflow?: WorkflowGraphDef;
+}
+
+export interface StudioBlueprint {
+  name: string;
+  role: string;
+  description: string;
+  icon: string;
+  system_prompt: string;
+  tools: string[];
+  skills: string[];
+  sub_agents: string[];
+  knowledge: AgentCanvasKnowledgeItem[];
+  guardrails: string[];
+  output_format: string;
+}
+
+export interface GuardrailsTestVerdict {
+  allowed: boolean;
+  flagged: boolean;
+  mode: string;
+  stage: string;
+  category: string;
+  reason: string;
+  refusal_message: string;
 }

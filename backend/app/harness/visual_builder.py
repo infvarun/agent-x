@@ -193,11 +193,11 @@ def build_solution_visualization(
 
     safe_title = (title or "Solution Visualization").strip()
     safe_sub = (subtitle or "").strip() or {
-        "sequence": "Interactive MermaidJS Sequence Diagram & GSAP Choreography",
-        "flowchart": "Interactive MermaidJS Decision Flowchart & GSAP Workflow",
-        "infographic": "Animated Executive Solution Infographic (GSAP 3)",
-        "architecture": "Interactive Architecture & Impact Flow (MermaidJS + GSAP)",
-        "auto": "Interactive Solution Visual (MermaidJS + GSAP 3)",
+        "sequence": "Interactive Sequence Diagram & Workflow Timeline",
+        "flowchart": "Interactive Decision Flowchart & Remediation Workflow",
+        "infographic": "Animated Executive Solution Infographic",
+        "architecture": "Interactive Architecture & Impact Flow",
+        "auto": "Interactive Solution Visual",
     }[vtype]
 
     spec = {
@@ -465,7 +465,7 @@ def build_solution_visualization(
 <div class="wrap">
   <header class="hero vis-anim">
     <div>
-      <div class="eyebrow"><span class="eyebrow-dot"></span> OPTIMUS VISUALIZER · MERMAIDJS + GSAP</div>
+      <div class="eyebrow"><span class="eyebrow-dot"></span> OPTIMUS VISUALIZER · INTERACTIVE STUDIO</div>
       <h1>{title_esc}</h1>
       <p class="sub">{sub_esc}</p>
     </div>
@@ -484,7 +484,7 @@ def build_solution_visualization(
   <section class="diagram-card vis-anim" id="diagramCard" style="display:none">
     <div class="card-head">
       <span class="card-title" id="diagramTitle">Interactive Solution Diagram</span>
-      <span class="sub" id="diagramHint" style="margin:0">MermaidJS + GSAP</span>
+      <span class="sub" id="diagramHint" style="margin:0">Interactive Diagram</span>
     </div>
     <div class="diagram-stage">
       <div class="diagram-zoom" id="mermaidHost"></div>

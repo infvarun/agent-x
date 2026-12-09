@@ -19,7 +19,7 @@ from sqlmodel import Session, col, select
 
 from ..auth import record_audit, user_has_approved_team
 from ..config import get_settings
-from ..models import AgentDefinition, Conversation, Message, ModelProvider, PendingAction, SessionFile, Team, TeamApplication, User, utcnow
+from ..models import AgentDefinition, Conversation, Message, ModelProvider, PendingAction, SessionFile, Team, TeamApplication, TeamMember, User, utcnow
 from .agents import (
     SKILL_CATALOG,
     clean_enterprise_markdown,
@@ -29,6 +29,7 @@ from .agents import (
 from .dashboard_builder import load_dashboard_state
 from .features import is_feature_enabled
 from .file_store import conv_dir, extract_xlsx_summary, file_view, get_session_file_path, list_session_files, save_text_file
+from .guardrails import build_guardrail_system_block, evaluate_prompt_guardrail, get_guardrails_policy
 from .model_routing import resolve_task_model
 from .providers import ProviderError, ProviderRegistry, get_provider_registry
 from .safety import check_destructive_command
@@ -96,6 +97,7 @@ def _build_system_prompt(
     agent: AgentDefinition,
     available_specialists: list[AgentDefinition],
     skill_packages: list[dict[str, Any]] | None = None,
+    guardrail_block: str = "",
 ) -> str:
     mode_rules = {
         "Ask": (
@@ -128,9 +130,11 @@ def _build_system_prompt(
             "- FILE GENERATION (Solution-Driven Only): ONLY call `write_session_file(filename, content, description)` when the solution actually needs a downloadable file artifact (for example, a `.sql` script for data modification/queries, `.html` for dashboards/visualizations, `.csv`/`.json` for data exports, or `.py`/`.sh` for runnable scripts). NEVER write a default `.md` summary file unless the user explicitly asks for a Markdown document.\n"
             "- LIVE BROWSER AUTOMATION: Call `browser_open` / `browser_query` / `browser_click` / `browser_scroll` / `browser_type` / `browser_extract` / `browser_screenshot` to navigate real sites and extract grounded data.\n"
             "- DYNATRACE DQL & LOGS (Standard Skill: `dynatrace-grail-dql` v8.0.1): Read `read_skill_file('dynatrace-grail-dql', 'SKILL.md')` (and domain guides such as `skills/dt-dql-essentials/SKILL.md`, `skills/dt-obs-problems/SKILL.md`, or `prompts/dt-incident-response.prompt.md`) to avoid DQL syntax pitfalls (`loglevel`, `==`, `in()` on arrays, `rollup:` timeseries rules) and run real DQL via `query_dynatrace_dql` or `search_dynatrace_logs`.\n"
-            "- SANDBOXED COMMANDS & ITSM WRITES (Human-Approval-Gated): Call `run_python_script`, `run_shell_command` (bash/sh/pwsh), "
+            "- SANDBOXED PYTHON, SESSION .VENV & ITSM WRITES (Human-Approval-Gated): Call `run_python_script`, `install_sandbox_packages`, `run_shell_command` (bash/sh/pwsh), "
             "or ServiceNow write tools (`add_work_note`, `update_incident`, `create_incident`, `create_change_request`). "
-            "Never propose destructive commands; the harness asks the user (Allow Once / Allow for Session / Reject) before running."
+            "To execute a `.py` file saved in the session sandbox, pass `filename='<file>.py'` directly to `run_python_script` (NEVER use `import runpy` or `exec`). "
+            "If a script needs a third-party Python package not yet installed, call `install_sandbox_packages(packages=[...], reason=...)` so the user can approve installing it inside this session's isolated `.venv`, then re-run `run_python_script`. "
+            "All file access is strictly jailed to the current session sandbox folder; never attempt to access parent or host folders."
         ),
     }.get(mode, "MODE: Agent.")
 
@@ -174,16 +178,31 @@ def _build_system_prompt(
 
     delegation_block = ""
     if agent.slug == "prime" and available_specialists:
-        roster_lines = [
+        inbuilt_roster = [
             f"- `{sp.slug}` ({sp.name} · {sp.role}): {sp.description}"
+            + (f" [tools: {', '.join((sp.tools or [])[:6])}]" if sp.tools else "")
             for sp in available_specialists
-            if sp.slug != "prime"
+            if sp.slug != "prime" and sp.kind != "custom"
         ]
-        delegation_block = (
-            "\nORCHESTRATOR SPECIALIST AGENTS (delegate via `delegate_to_agent(agent_slug, task)` when helpful):\n"
-            + "\n".join(roster_lines)
-            + "\n"
-        )
+        custom_roster = [
+            f"- `{sp.slug}` ({sp.name} · {sp.role} · CUSTOM): {sp.description}"
+            + (f" [tools: {', '.join((sp.tools or [])[:6])}]" if sp.tools else "")
+            + (f" [skills: {', '.join((sp.skills or [])[:4])}]" if sp.skills else "")
+            for sp in available_specialists
+            if sp.slug != "prime" and sp.kind == "custom"
+        ]
+        sections: list[str] = []
+        if inbuilt_roster:
+            sections.append("Inbuilt Specialist Agents:\n" + "\n".join(inbuilt_roster))
+        if custom_roster:
+            sections.append("Custom Specialist Agents (prioritize when domain matches):\n" + "\n".join(custom_roster))
+        if sections:
+            delegation_block = (
+                "\nORCHESTRATOR SPECIALIST ROSTER — INBUILT + CUSTOM "
+                "(orchestrate via `delegate_to_agent(agent_slug, task)` or inspect live via `list_available_agents()`):\n"
+                + "\n\n".join(sections)
+                + "\n"
+            )
 
     context_lines = [
         f"Active Agent: {agent.name} ({agent.role or agent.kind})",
@@ -289,7 +308,9 @@ def _build_system_prompt(
         "- Wrap all DQL queries in ```dql fences and commands/code in ```bash / ```powershell / ```python fences."
     )
 
+    guardrail_section = f"{guardrail_block}\n\n" if guardrail_block else ""
     return (
+        f"{guardrail_section}"
         f"{agent.system_prompt.strip() or 'You are Prime, Pfizer Digital Enterprise Application Operations Copilot.'}\n\n"
         f"{mode_rules}\n\n"
         f"{skill_hierarchy}"
@@ -448,10 +469,11 @@ def _resolve_allowed_tools(
 ) -> tuple[set[str] | None, bool]:
     """Return (allowed_tools_set, include_delegation) for the active agent."""
     if agent.slug == "prime":
-        # Prime Orchestrator can delegate via delegate_to_agent AND also invoke tools
-        # of enabled inbuilt specialists so compact local models never stall.
+        # Prime Orchestrator can discover & delegate to ALL enabled Inbuilt + Custom agents
+        # and expose their tools into Copilot SDK custom_agents so custom specialists keep full tool access.
         union: set[str] = set(agent.tools or [])
         union.update({
+            "list_available_agents",
             "delegate_to_agent",
             "list_skill_packages",
             "read_skill_file",
@@ -467,7 +489,7 @@ def _resolve_allowed_tools(
             "browser_query",
         })
         for sp in all_specialists:
-            if sp.enabled and sp.kind == "inbuilt":
+            if sp.enabled and sp.slug != "prime":
                 union.update(sp.tools or [])
         return union, True
     scoped = set(agent.tools or [])
@@ -507,7 +529,16 @@ async def _run_subagent(
         skill_pkgs = [p for p in skill_pkgs if p.get("scope") == "global"]
     allow_dash = is_feature_enabled(session, "first_comer_dashboard_studio")
     allow_code = is_feature_enabled(session, "first_comer_code_sandbox")
-    sub_sys = _build_system_prompt(ctx, mode, None, target_agent, [], skill_packages=skill_pkgs)
+    guardrail_block = build_guardrail_system_block(get_guardrails_policy(session))
+    sub_sys = _build_system_prompt(
+        ctx,
+        mode,
+        None,
+        target_agent,
+        [],
+        skill_packages=skill_pkgs,
+        guardrail_block=guardrail_block,
+    )
     sub_tools = schemas_for_mode(
         mode,
         has_app=ctx.app is not None,
@@ -651,11 +682,25 @@ async def _run_loop(
     registry = get_provider_registry()
     settings = get_settings()
 
+    from ..auth import is_admin_user as _is_admin_u
+
+    member_team_ids = {
+        m.team_id
+        for m in session.exec(
+            select(TeamMember).where(
+                TeamMember.user_id == ctx.user.id,
+                TeamMember.approval_status == "approved",
+            )
+        ).all()
+    }
     specialists = list_agents_for_context(
         session,
         team_id=ctx.team.id if ctx.team else None,
         app_id=ctx.app.id if ctx.app else None,
         include_disabled=False,
+        current_user_id=ctx.user.id,
+        user_team_ids=member_team_ids,
+        is_admin=_is_admin_u(ctx.user),
     )
     active_agent = (
         get_agent_by_slug(session, agent_slug or "prime")
@@ -697,7 +742,16 @@ async def _run_loop(
         skill_pkgs = [p for p in skill_pkgs if p.get("scope") == "global"]
     allow_dash = is_feature_enabled(session, "first_comer_dashboard_studio")
     allow_code = is_feature_enabled(session, "first_comer_code_sandbox")
-    system_prompt = _build_system_prompt(ctx, mode, incident_number, active_agent, specialists, skill_packages=skill_pkgs)
+    guardrail_block = build_guardrail_system_block(get_guardrails_policy(session))
+    system_prompt = _build_system_prompt(
+        ctx,
+        mode,
+        incident_number,
+        active_agent,
+        specialists,
+        skill_packages=skill_pkgs,
+        guardrail_block=guardrail_block,
+    )
     _, slash_directive = resolve_slash_command_directive(
         latest_prompt,
         {str(p.get("slug") or "") for p in skill_pkgs},
@@ -1350,6 +1404,78 @@ async def stream_user_turn(
         initial_activities.append(att_step)
         yield sse("activity", {"activity": att_step})
 
+    # Layer 1 Pre-Execution Pfizer Workplace & Safety Guardrail Gate
+    verdict = await evaluate_prompt_guardrail(
+        session,
+        prompt.strip(),
+        has_attachments=bool(attached_views),
+        has_app_context=ctx.app is not None,
+        model_ref=model_ref,
+    )
+    if verdict.get("flagged"):
+        audit_action = "guardrail.monitored" if verdict.get("allowed") else "guardrail.blocked"
+        record_audit(
+            session,
+            user.id,
+            audit_action,
+            str(verdict.get("category") or "off_topic"),
+            {
+                "stage": verdict.get("stage"),
+                "mode": verdict.get("mode"),
+                "reason": verdict.get("reason"),
+                "prompt_preview": prompt.strip()[:180],
+                "conversation_id": conversation.id,
+            },
+        )
+        session.commit()
+
+    if not verdict.get("allowed", True):
+        refusal_text = str(verdict.get("refusal_message") or "This request is outside Pfizer Digital workplace scope.")
+        guard_step = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "kind": "guardrail",
+            "icon": "shield",
+            "agent": active_agent.name if active_agent else "Prime",
+            "label": "Blocked by Pfizer Workplace Guardrails",
+            "detail": str(verdict.get("reason") or verdict.get("category") or "Off-topic or restricted request"),
+            "status": "done",
+        }
+        all_acts = [*initial_activities, guard_step]
+        yield sse("activity", {"activity": guard_step})
+        yield sse("token", {"text": refusal_text})
+        guard_msg = Message(
+            conversation_id=conversation.id,
+            role="assistant",
+            content=refusal_text,
+            meta={
+                "mode": mode,
+                "model": "guardrail",
+                "agent_slug": agent_slug,
+                "agent": active_agent.name if active_agent else "Prime",
+                "activities": all_acts,
+                "guardrail_blocked": True,
+                "guardrail_category": verdict.get("category"),
+                "guardrail_stage": verdict.get("stage"),
+                "guardrail_reason": verdict.get("reason"),
+            },
+        )
+        session.add(guard_msg)
+        conversation.updated_at = utcnow()
+        session.commit()
+        session.refresh(guard_msg)
+        yield sse("done", {
+            "message_id": guard_msg.id,
+            "conversation_id": conversation.id,
+            "mode": mode,
+            "model": "guardrail",
+            "agent_slug": agent_slug,
+            "agent": active_agent.name if active_agent else "Prime",
+            "guardrail_blocked": True,
+            "guardrail_category": verdict.get("category"),
+            "files": list_session_files(session, conversation.id),
+        })
+        return
+
     async for chunk in _run_loop(
         session,
         conversation,
@@ -1559,6 +1685,78 @@ async def stream_action_decision(
             "artifacts": artifacts,
             "tool_trace": trace,
             "activities": activities,
+        })
+        return
+
+    # Layer 1 Pre-Execution Pfizer Workplace & Safety Guardrail Gate
+    verdict = await evaluate_prompt_guardrail(
+        session,
+        prompt.strip(),
+        has_attachments=bool(attached_views),
+        has_app_context=ctx.app is not None,
+        model_ref=model_ref,
+    )
+    if verdict.get("flagged"):
+        audit_action = "guardrail.monitored" if verdict.get("allowed") else "guardrail.blocked"
+        record_audit(
+            session,
+            user.id,
+            audit_action,
+            str(verdict.get("category") or "off_topic"),
+            {
+                "stage": verdict.get("stage"),
+                "mode": verdict.get("mode"),
+                "reason": verdict.get("reason"),
+                "prompt_preview": prompt.strip()[:180],
+                "conversation_id": conversation.id,
+            },
+        )
+        session.commit()
+
+    if not verdict.get("allowed", True):
+        refusal_text = str(verdict.get("refusal_message") or "This request is outside Pfizer Digital workplace scope.")
+        guard_step = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "kind": "guardrail",
+            "icon": "shield",
+            "agent": active_agent.name if active_agent else "Prime",
+            "label": "Blocked by Pfizer Workplace Guardrails",
+            "detail": str(verdict.get("reason") or verdict.get("category") or "Off-topic or restricted request"),
+            "status": "done",
+        }
+        all_acts = [*initial_activities, guard_step]
+        yield sse("activity", {"activity": guard_step})
+        yield sse("token", {"text": refusal_text})
+        guard_msg = Message(
+            conversation_id=conversation.id,
+            role="assistant",
+            content=refusal_text,
+            meta={
+                "mode": mode,
+                "model": "guardrail",
+                "agent_slug": agent_slug,
+                "agent": active_agent.name if active_agent else "Prime",
+                "activities": all_acts,
+                "guardrail_blocked": True,
+                "guardrail_category": verdict.get("category"),
+                "guardrail_stage": verdict.get("stage"),
+                "guardrail_reason": verdict.get("reason"),
+            },
+        )
+        session.add(guard_msg)
+        conversation.updated_at = utcnow()
+        session.commit()
+        session.refresh(guard_msg)
+        yield sse("done", {
+            "message_id": guard_msg.id,
+            "conversation_id": conversation.id,
+            "mode": mode,
+            "model": "guardrail",
+            "agent_slug": agent_slug,
+            "agent": active_agent.name if active_agent else "Prime",
+            "guardrail_blocked": True,
+            "guardrail_category": verdict.get("category"),
+            "files": list_session_files(session, conversation.id),
         })
         return
 

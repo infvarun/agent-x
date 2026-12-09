@@ -5,15 +5,16 @@ import type { ApprovalRequestItem, ApprovalsResponse } from "../types";
 import { Icon } from "./Icons";
 
 type StatusFilter = "pending" | "approved" | "rejected" | "all";
-type TypeFilter = "all" | "team_create" | "team_join" | "app_onboard";
+type TypeFilter = "all" | "team_create" | "team_join" | "app_onboard" | "agent_global";
 
 const TYPE_META: Record<
   ApprovalRequestItem["request_type"],
-  { label: string; pill: string; icon: "team" | "app" }
+  { label: string; pill: string; icon: "team" | "app" | "star" }
 > = {
   team_create: { label: "Create Team", pill: "pill-pfizer", icon: "team" },
   team_join: { label: "Join Team", pill: "pill-teal", icon: "team" },
   app_onboard: { label: "Onboard App", pill: "pill-yellow", icon: "app" },
+  agent_global: { label: "Global Agent", pill: "pill-pfizer", icon: "star" },
 };
 
 export function ApprovalsPanel({
@@ -116,7 +117,7 @@ export function ApprovalsPanel({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          {(["all", "team_create", "team_join", "app_onboard"] as TypeFilter[]).map((t) => (
+          {(["all", "team_create", "team_join", "app_onboard", "agent_global"] as TypeFilter[]).map((t) => (
             <button
               key={t}
               type="button"

@@ -4,6 +4,7 @@ import { apiGet, getToken, setToken } from "./api";
 import { clearStoredIdToken, getStoredIdToken } from "./oauth";
 import type {
   AgentDefinition,
+  AppPulseItem,
   ApprovalsResponse,
   AuthConfig,
   CopilotMode,
@@ -21,17 +22,29 @@ import { Modal } from "./components/Modal";
 import { AdminDashboardView, type AdminTab } from "./views/AdminDashboardView";
 import { AppSetupView } from "./views/AppSetupView";
 import { HomeView } from "./views/HomeView";
+import { LibraryView } from "./views/LibraryView";
 import { LoginView } from "./views/LoginView";
 import { TeamSetupView } from "./views/TeamSetupView";
+import { UserSettingsView } from "./views/UserSettingsView";
 import { WorkspaceView } from "./views/WorkspaceView";
 import { emitComposerInsert, onOpenSkillHelp } from "./lib/skillBus";
 import { dismissMascotStatus, getMascotSignal, subscribeMascot, type MascotBubble } from "./lib/mascotBus";
 
 const AppConfigView = lazy(() => import("./views/AppConfigView"));
-const ProviderSettingsModal = lazy(() => import("./components/ProviderSettingsModal"));
+const AgentStudioView = lazy(() => import("./views/AgentStudioView"));
 const SkillHelpModal = lazy(() => import("./components/SkillHelpModal"));
 
-type View = "home" | "teams" | "add-app" | "configure" | "workspace" | "admin" | "approvals";
+type View =
+  | "home"
+  | "teams"
+  | "add-app"
+  | "configure"
+  | "workspace"
+  | "admin"
+  | "approvals"
+  | "library"
+  | "settings"
+  | "agent-studio";
 
 function initials(name: string) {
   return name
@@ -253,7 +266,7 @@ function OptimusShell() {
   const { mutate: clearAllSwr } = useSWRConfig();
   const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getToken()));
   const [view, setView] = useState<View>("home");
-  const [returnView, setReturnView] = useState<"home" | "workspace">("home");
+  const [returnView, setReturnView] = useState<"home" | "workspace" | "agent-studio">("home");
   const [pendingBanner, setPendingBanner] = useState<string>("");
   const [teamId, setTeamId] = useState<number | null>(null);
   const [appId, setAppId] = useState<number | null>(null);
@@ -265,13 +278,14 @@ function OptimusShell() {
   const [mode, setMode] = useState<CopilotMode>("Agent");
   const [mascotBubble, setMascotBubble] = useState<MascotBubble | null>(() => getMascotSignal().bubble);
   const [agentSlug, setAgentSlug] = useState<string>("prime");
+  const [studioAgentId, setStudioAgentId] = useState<number | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<"audit" | "teams" | "skills" | "agents">("audit");
   const [workspaceChatActive, setWorkspaceChatActive] = useState<boolean>(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"providers" | "agents" | "skills" | "audit" | "connectors">("providers");
   const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>("approvals");
   const [usageOpen, setUsageOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
   const [mascotMenuOpen, setMascotMenuOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpInitialCmd, setHelpInitialCmd] = useState<string | undefined>(undefined);
@@ -326,6 +340,19 @@ function OptimusShell() {
     authed ? "/api/my-apps" : null,
     apiGet,
   );
+  const isFirstComerUser = Boolean(user && user.has_approved_team === false && !user.is_admin);
+  const { data: appPulse } = useSWR<AppPulseItem[]>(
+    authed && !isFirstComerUser ? "/api/my-apps/pulse" : null,
+    apiGet,
+    { refreshInterval: 60000, revalidateOnFocus: true },
+  );
+  const pulseItems = appPulse ?? [];
+  const totalOpenProblems = pulseItems.reduce((acc, p) => acc + p.open_problems, 0);
+  const totalOpenIncidents = pulseItems.reduce((acc, p) => acc + p.open_incidents, 0);
+  const alertApps = pulseItems.filter(
+    (p) => p.configured && p.approval_status === "approved" && (p.open_problems > 0 || p.open_incidents > 0),
+  );
+  const bellBadgeCount = totalOpenProblems > 0 ? totalOpenProblems : totalOpenIncidents;
 
   const onboardedApps = myApps ?? [];
   const activeApp =
@@ -426,6 +453,13 @@ function OptimusShell() {
     if (!mascotInTopbar) setMascotMenuOpen(false);
   }, [mascotInTopbar]);
 
+  // Keep non-Prime agent selection strictly scoped to App Command Center
+  useEffect(() => {
+    if (view !== "workspace" && agentSlug !== "prime") {
+      setAgentSlug("prime");
+    }
+  }, [view, agentSlug]);
+
   useEffect(() => {
     if (!mascotMenuOpen) return;
     function onPointerDown(e: MouseEvent) {
@@ -468,9 +502,9 @@ function OptimusShell() {
     setToken(null);
     setHasToken(false);
     setProfileOpen(false);
+    setAlertsOpen(false);
     setMascotMenuOpen(false);
     setPickerOpen(false);
-    setSettingsOpen(false);
     setUsageOpen(false);
     setHelpOpen(false);
     setView("home");
@@ -765,27 +799,7 @@ function OptimusShell() {
                       </button>
                     ) : null}
 
-                    {user.is_admin ? (
-                      <button
-                        type="button"
-                        className="mascot-menu-item stagger-item"
-                        style={{ ["--i" as string]: 5 }}
-                        onClick={() => {
-                          setMascotMenuOpen(false);
-                          setAdminInitialTab("approvals");
-                          setView("admin");
-                        }}
-                      >
-                        <span className="tile-icon" style={{ width: 34, height: 34 }}>
-                          <Icon name="shield" size={16} />
-                        </span>
-                        <span className="mascot-menu-copy">
-                          <strong>Admin Control Center</strong>
-                          <small>Manage approvals, users, features, skills, agents &amp; models</small>
-                        </span>
-                        <Icon name="arrow" size={14} />
-                      </button>
-                    ) : user.is_site_manager ? (
+                    {!user.is_admin && user.is_site_manager ? (
                       <button
                         type="button"
                         className="mascot-menu-item stagger-item"
@@ -834,25 +848,6 @@ function OptimusShell() {
         </div>
 
         <div className="topbar-right">
-          <button
-            type="button"
-            className="context-chip"
-            onClick={() => {
-              setHelpInitialCmd(undefined);
-              setHelpOpen(true);
-            }}
-            style={
-              helpOpen
-                ? { borderColor: "var(--pfizer)", background: "rgba(0, 0, 201, 0.08)", color: "var(--pfizer)" }
-                : undefined
-            }
-            aria-label="Help — Know what skill to use"
-            title="Skill Guide & Documentation (/slash commands)"
-          >
-            <Icon name="book" size={14} />
-            <span style={{ fontWeight: 700 }}>Help</span>
-          </button>
-
           {/* Admin Super-User Control Center or Site Manager Approvals Shortcut */}
           {user.is_admin ? (
             <button
@@ -916,6 +911,131 @@ function OptimusShell() {
             <Icon name="chevron" size={14} />
           </button>
 
+          {/* Topbar Notification Bell (Live App Alerts & Open Incidents) */}
+          {!isFirstComerUser ? (
+            <div
+              className="notif-bell-wrap"
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget)) setAlertsOpen(false);
+              }}
+            >
+              <button
+                type="button"
+                className={`notif-bell-btn${alertsOpen ? " is-open" : ""}`}
+                aria-label={
+                  bellBadgeCount > 0
+                    ? `Notifications (${totalOpenProblems} active alerts, ${totalOpenIncidents} open incidents)`
+                    : "Notifications — All applications healthy"
+                }
+                aria-expanded={alertsOpen}
+                title={
+                  bellBadgeCount > 0
+                    ? `${totalOpenProblems} active alert${totalOpenProblems === 1 ? "" : "s"} · ${totalOpenIncidents} open incident${totalOpenIncidents === 1 ? "" : "s"}`
+                    : "All applications healthy"
+                }
+                onClick={() => {
+                  setProfileOpen(false);
+                  setAlertsOpen((v) => !v);
+                }}
+              >
+                <Icon name="bell" size={16} />
+                {bellBadgeCount > 0 ? (
+                  <span className="notif-bell-badge">{bellBadgeCount > 99 ? "99+" : bellBadgeCount}</span>
+                ) : null}
+              </button>
+
+              {alertsOpen ? (
+                <div className="notif-popover" role="region" aria-label="Application alerts and notifications">
+                  <div className="notif-popover-head">
+                    <div>
+                      <strong style={{ display: "block", fontSize: 13, color: "var(--ink-deep)" }}>
+                        Application Alerts
+                      </strong>
+                      <small style={{ fontSize: 11.5, color: "var(--steel)" }}>
+                        {bellBadgeCount > 0
+                          ? `${totalOpenProblems} active alert${totalOpenProblems === 1 ? "" : "s"} · ${totalOpenIncidents} open incident${totalOpenIncidents === 1 ? "" : "s"}`
+                          : `${pulseItems.length} monitored application${pulseItems.length === 1 ? "" : "s"} healthy`}
+                      </small>
+                    </div>
+                    {bellBadgeCount > 0 ? (
+                      <span className="pill pill-coral" style={{ fontSize: 10.5, padding: "2px 7px" }}>
+                        Attention
+                      </span>
+                    ) : (
+                      <span className="pill pill-success" style={{ fontSize: 10.5, padding: "2px 7px" }}>
+                        Healthy
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="notif-popover-list">
+                    {alertApps.length > 0 ? (
+                      alertApps.map((item) => (
+                        <button
+                          key={item.app_id}
+                          type="button"
+                          className="notif-popover-item"
+                          onClick={() => {
+                            setAlertsOpen(false);
+                            setTeamId(item.app.team_id);
+                            setAppId(item.app.id);
+                            setWorkspaceChatActive(false);
+                            setView("workspace");
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <strong style={{ display: "block", fontSize: 13, color: "var(--ink-deep)" }}>
+                              {item.name}
+                            </strong>
+                            <small className="mono" style={{ fontSize: 11, color: "var(--steel)" }}>
+                              {item.number} · {item.team_name}
+                            </small>
+                            {item.top_incident ? (
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: "var(--slate)",
+                                  marginTop: 4,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                <span className="mono" style={{ fontWeight: 700, color: "var(--pfizer)" }}>
+                                  {item.top_incident.number}
+                                </span>{" "}
+                                {item.top_incident.short_description}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, flexShrink: 0 }}>
+                            {item.open_problems > 0 ? (
+                              <span className="pill pill-yellow" style={{ fontSize: 10, padding: "1px 6px" }}>
+                                {item.open_problems} alert{item.open_problems === 1 ? "" : "s"}
+                              </span>
+                            ) : null}
+                            {item.open_incidents > 0 ? (
+                              <span
+                                className={`pill ${item.critical_incidents > 0 ? "pill-coral" : "pill-neutral"}`}
+                                style={{ fontSize: 10, padding: "1px 6px" }}
+                              >
+                                {item.open_incidents} open
+                              </span>
+                            ) : null}
+                          </div>
+                        </button>
+                      ))
+                    ) : (
+                      <div style={{ padding: "18px 12px", textAlign: "center", fontSize: 12.5, color: "var(--steel)" }}>
+                        All onboarded applications are healthy with zero active alerts.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {/* Page 1 — AK Avatar Menu (Name, Settings -> Model Provider, Usage, Log out) */}
           <div
             className="profile-wrap"
@@ -975,50 +1095,26 @@ function OptimusShell() {
                     ) : null}
                   </div>
                 </div>
-                {user.is_admin ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProfileOpen(false);
-                        setAdminInitialTab("approvals");
-                        setView("admin");
-                      }}
-                    >
-                      <Icon name="shield" size={15} /> Admin Dashboard
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProfileOpen(false);
-                        setSettingsTab("providers");
-                        setSettingsOpen(true);
-                      }}
-                    >
-                      <Icon name="sliders" size={15} /> Settings
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProfileOpen(false);
-                        setSettingsTab("skills");
-                        setSettingsOpen(true);
-                      }}
-                    >
-                      <Icon name="book" size={15} /> Skills Studio
-                    </button>
-                  </>
-                ) : user.is_site_manager ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setProfileOpen(false);
-                      setView("approvals");
-                    }}
-                  >
-                    <Icon name="check" size={15} /> Approvals Queue
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileOpen(false);
+                    setReturnView(view === "workspace" ? "workspace" : "home");
+                    setView("settings");
+                  }}
+                >
+                  <Icon name="sliders" size={15} /> Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileOpen(false);
+                    setHelpInitialCmd(undefined);
+                    setHelpOpen(true);
+                  }}
+                >
+                  <Icon name="book" size={15} /> Help
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1043,11 +1139,22 @@ function OptimusShell() {
         view !== "configure" &&
         view !== "admin" &&
         view !== "approvals" &&
-        onboardedApps.length > 0 ? (
+        view !== "library" &&
+        view !== "settings" &&
+        view !== "agent-studio" ? (
           <AppRail
             apps={onboardedApps}
             activeAppId={activeApp?.id ?? null}
             canOnboardApp={canOnboardAnyApp}
+            onOpenLibrary={() => {
+              setReturnView("home");
+              setView("library");
+            }}
+            onOpenAgentStudio={() => {
+              setStudioAgentId(null);
+              setReturnView("home");
+              setView("agent-studio");
+            }}
             onConfigure={(a) => {
               setTeamId(a.team_id);
               setAppId(a.id);
@@ -1071,7 +1178,9 @@ function OptimusShell() {
             view !== "configure" &&
             view !== "admin" &&
             view !== "approvals" &&
-            onboardedApps.length > 0
+            view !== "library" &&
+            view !== "settings" &&
+            view !== "agent-studio"
               ? view === "home"
                 ? " has-app-dock-home"
                 : " has-app-dock"
@@ -1210,6 +1319,57 @@ function OptimusShell() {
             />
           ) : null}
 
+          {view === "agent-studio" ? (
+            <Suspense fallback={<div style={{ padding: 32 }}>Loading Agent Studio canvas…</div>}>
+              <AgentStudioView
+                user={user}
+                teams={myTeams.length ? myTeams : allTeams}
+                apps={onboardedApps}
+                models={availableModels}
+                agents={agents ?? []}
+                initialAgentId={studioAgentId}
+                onBack={() => setView(returnView)}
+                onOpenSkillStudio={() => {
+                  setSettingsInitialTab("skills");
+                  setReturnView("agent-studio");
+                  setView("settings");
+                }}
+                onAgentsChanged={() => {
+                  void mutateAgents();
+                  if (canReviewApprovals) void mutatePendingApprovals();
+                }}
+              />
+            </Suspense>
+          ) : null}
+
+          {view === "library" ? <LibraryView onBack={() => setView(returnView)} /> : null}
+
+          {view === "settings" ? (
+            <UserSettingsView
+              user={user}
+              teams={myTeams}
+              models={availableModels}
+              agents={agents ?? []}
+              initialTab={settingsInitialTab}
+              onBack={() => setView(returnView)}
+              onManageTeam={(tid) => {
+                setManageTeamId(tid);
+                setTeamViewMode("manage");
+                setReturnView("home");
+                setView("teams");
+              }}
+              onOpenAgentStudio={(aid) => {
+                setStudioAgentId(aid ?? null);
+                setReturnView("home");
+                setView("agent-studio");
+              }}
+              onAgentsChanged={() => {
+                void mutateAgents();
+                if (canReviewApprovals) void mutatePendingApprovals();
+              }}
+            />
+          ) : null}
+
           {view === "admin" && user.is_admin ? (
             <AdminDashboardView
               currentUser={user}
@@ -1240,7 +1400,7 @@ function OptimusShell() {
             <div style={{ maxWidth: 1020, margin: "0 auto", padding: "24px 24px 48px", display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView("home")}>
+                  <button type="button" className="btn-back" onClick={() => setView("home")}>
                     <Icon name="back" size={14} /> Back
                   </button>
                   <div>
@@ -1312,6 +1472,7 @@ function OptimusShell() {
               onMode={setMode}
               mascot={mascotInWorkspaceIdle ? mascotElement : null}
               onChatActiveChange={setWorkspaceChatActive}
+              onBack={() => setView("home")}
               onConfigure={(a) => {
                 setTeamId(a.team_id);
                 setAppId(a.id);
@@ -1383,25 +1544,6 @@ function OptimusShell() {
                 emitComposerInsert(`${cmd.command} `);
               }, needsNav ? 60 : 0);
             }}
-          />
-        </Suspense>
-      ) : null}
-
-      {settingsOpen ? (
-        <Suspense fallback={null}>
-          <ProviderSettingsModal
-            providers={providers}
-            authConfig={authConfig}
-            agents={agents ?? []}
-            initialTab={settingsTab}
-            onUpdated={(next) => {
-              void mutateProviders(next, false);
-              if (model !== "auto" && next.available_models.length && !next.available_models.some((m) => m.ref === model)) {
-                setModel("auto");
-              }
-            }}
-            onAgentsChanged={() => void mutateAgents()}
-            onClose={() => setSettingsOpen(false)}
           />
         </Suspense>
       ) : null}

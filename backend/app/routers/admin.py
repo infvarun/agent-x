@@ -18,6 +18,7 @@ from ..auth import (
 )
 from ..db import get_session
 from ..harness.features import get_feature_list, update_feature_flags
+from ..harness.guardrails import evaluate_prompt_guardrail, get_guardrails_policy, save_guardrails_policy
 from ..harness.model_routing import get_model_routing_payload, update_model_routing
 from ..harness.providers import get_provider_registry
 from ..harness.session_cleanup import cleanup_expired_session_folders, get_session_cleanup_status
@@ -61,6 +62,7 @@ def _serialize_approval(session: Session, req: ApprovalRequest) -> dict[str, Any
     decider = session.get(User, req.decided_by_user_id) if req.decided_by_user_id else None
     team = session.get(Team, req.team_id) if req.team_id else None
     app = session.get(TeamApplication, req.team_app_id) if req.team_app_id else None
+    agent = session.get(AgentDefinition, req.agent_id) if getattr(req, "agent_id", None) else None
     return {
         "id": req.id,
         "request_type": req.request_type,
@@ -68,6 +70,7 @@ def _serialize_approval(session: Session, req: ApprovalRequest) -> dict[str, Any
         "target_label": req.target_label,
         "team_id": req.team_id,
         "team_app_id": req.team_app_id,
+        "agent_id": getattr(req, "agent_id", None),
         "note": req.note,
         "decision_note": req.decision_note,
         "requester": {
@@ -86,6 +89,15 @@ def _serialize_approval(session: Session, req: ApprovalRequest) -> dict[str, Any
             "approval_status": app.approval_status,
         }
         if app
+        else None,
+        "agent": {
+            "id": agent.id,
+            "slug": agent.slug,
+            "name": agent.name,
+            "visibility": agent.visibility,
+            "approval_status": agent.approval_status,
+        }
+        if agent
         else None,
         "decided_by": {"id": decider.id, "name": decider.name, "email": decider.email} if decider else None,
         "created_at": iso_utc(req.created_at),
@@ -303,17 +315,21 @@ def admin_update_user_roles(
 @router.get("/approvals")
 def list_approvals(
     status_filter: str = Query(default="pending", alias="status"),
-    _: User = Depends(require_approver),
+    reviewer: User = Depends(require_approver),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    """Approvals Queue accessible to Admins and Site Managers."""
+    """Approvals Queue accessible to Admins (all requests including Global Custom Agents) and Site Managers."""
+    admin_flag = is_admin_user(reviewer)
     stmt = select(ApprovalRequest).order_by(col(ApprovalRequest.created_at).desc())
+    if not admin_flag:
+        stmt = stmt.where(ApprovalRequest.request_type != "agent_global")
     if status_filter in ("pending", "approved", "rejected"):
         stmt = stmt.where(ApprovalRequest.status == status_filter)
     rows = session.exec(stmt).all()
-    pending_count = session.exec(
-        select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == "pending")
-    ).one()
+    pending_stmt = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == "pending")
+    if not admin_flag:
+        pending_stmt = pending_stmt.where(ApprovalRequest.request_type != "agent_global")
+    pending_count = session.exec(pending_stmt).one()
     return {
         "pending_count": int(pending_count),
         "items": [_serialize_approval(session, r) for r in rows],
@@ -391,6 +407,19 @@ def decide_approval(
             app.updated_at = utcnow()
             session.add(app)
 
+    elif req.request_type == "agent_global" and getattr(req, "agent_id", None):
+        if not is_admin_user(reviewer):
+            raise HTTPException(status_code=403, detail="Only Admins can approve or reject custom agent publishing requests.")
+        ag = session.get(AgentDefinition, req.agent_id)
+        if ag:
+            ag.approval_status = new_status
+            if new_status == "approved":
+                if not ag.visibility:
+                    ag.visibility = "global"
+                ag.enabled = True
+            ag.updated_at = utcnow()
+            session.add(ag)
+
     record_audit(
         session,
         reviewer.id,
@@ -401,3 +430,106 @@ def decide_approval(
     session.commit()
     session.refresh(req)
     return _serialize_approval(session, req)
+
+
+# ---------------------------------------------------------------------------
+# Guardrails Policy & Live Simulator (Admin Only)
+# ---------------------------------------------------------------------------
+
+
+class GuardrailsUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    mode: str | None = None  # strict | standard | monitor
+    use_llm_classifier: bool | None = None
+    classifier_model: str | None = None
+    block_off_topic: bool | None = None
+    block_unsafe_nsfw: bool | None = None
+    block_prompt_injection: bool | None = None
+    block_pii_secrets: bool | None = None
+    allowed_topics: list[str] | None = None
+    blocked_topics: list[str] | None = None
+    custom_blocked_keywords: list[str] | None = None
+    custom_allowed_keywords: list[str] | None = None
+    refusal_message: str | None = None
+
+
+class GuardrailsTestRequest(BaseModel):
+    prompt: str
+
+
+def _guardrails_admin_payload(session: Session) -> dict[str, Any]:
+    from ..models import AuditLog
+
+    policy = get_guardrails_policy(session)
+    rows = session.exec(
+        select(AuditLog, User)
+        .join(User, User.id == AuditLog.user_id)
+        .where(col(AuditLog.action).in_(["guardrail.blocked", "guardrail.monitored"]))
+        .order_by(col(AuditLog.created_at).desc())
+        .limit(50)
+    ).all()
+    blocked_count = sum(1 for log, _ in rows if log.action == "guardrail.blocked")
+    monitored_count = sum(1 for log, _ in rows if log.action == "guardrail.monitored")
+    recent_events = [
+        {
+            "id": log.id,
+            "action": log.action,
+            "user": u.name,
+            "user_email": u.email,
+            "category": log.target,
+            "detail": log.detail or {},
+            "created_at": iso_utc(log.created_at),
+        }
+        for log, u in rows
+    ]
+    return {
+        "policy": policy,
+        "stats": {
+            "blocked_count": blocked_count,
+            "monitored_count": monitored_count,
+        },
+        "recent_events": recent_events,
+    }
+
+
+@router.get("/admin/guardrails")
+def admin_get_guardrails(
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    return _guardrails_admin_payload(session)
+
+
+@router.patch("/admin/guardrails")
+def admin_update_guardrails(
+    body: GuardrailsUpdateRequest,
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    updates = body.model_dump(exclude_none=True)
+    save_guardrails_policy(session, updates)
+    record_audit(
+        session,
+        admin.id,
+        "admin.guardrails.update",
+        "guardrails_policy",
+        {"updated_keys": sorted(updates.keys())},
+    )
+    session.commit()
+    return _guardrails_admin_payload(session)
+
+
+@router.post("/admin/guardrails/test")
+async def admin_test_guardrails(
+    body: GuardrailsTestRequest,
+    admin: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    verdict = await evaluate_prompt_guardrail(
+        session,
+        body.prompt,
+        has_attachments=False,
+        has_app_context=False,
+        force_evaluate=True,
+    )
+    return verdict

@@ -22,12 +22,21 @@ import type {
   ToolTraceItem,
 } from "../types";
 import { Icon, type Glyph } from "./Icons";
+import { ShareResourceModal } from "./ShareResourceModal";
 import { TelemetryChart } from "./TelemetryChart";
 
 const MarkdownBody = lazy(() => import("./MarkdownBody"));
 
 export const RESULT_TABS = ["Solution Overview", "Human in loop", "Visualize", "Browser", "Files"] as const;
 export type ResultTab = (typeof RESULT_TABS)[number];
+
+export interface WorkflowProgressPill {
+  node_id: string;
+  label: string;
+  status: string;
+  duration_ms?: number;
+  branch_taken?: string;
+}
 
 export interface ActiveTurnView {
   prompt: string;
@@ -41,6 +50,7 @@ export interface ActiveTurnView {
   diagram: string[];
   toolTrace: ToolTraceItem[];
   activities: AgentActivityItem[];
+  workflowSteps?: WorkflowProgressPill[];
   todo?: TodoPlanState | null;
   sessionPermissions: string[];
   artifacts: Artifact[];
@@ -93,12 +103,13 @@ const TOOL_VERB_MAP: Record<string, string> = {
   "generate html dashboard": "Built animated dashboard",
   "update html dashboard": "Updated live dashboard",
   "generate html presentation": "Built animated presentation",
-  "generate solution visual": "Built MermaidJS + GSAP visual",
+  "generate solution visual": "Built interactive visual",
   "analyze uploaded pdf": "Analyzed PDF document",
   "read session file": "Read file",
   "write session file": "Wrote file",
   "list session files": "Listed workspace files",
   "run python script": "Ran Python script",
+  "install sandbox packages": "Installed sandbox libraries",
   "run shell command": "Ran shell command",
   "inspect database schema": "Inspected database schema",
   "run readonly sql query": "Ran SQL query",
@@ -760,6 +771,7 @@ export function SessionFileRow({ file }: { file: SessionFile }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const isImage = file.mime_type.startsWith("image/");
 
   async function togglePreview() {
@@ -817,6 +829,14 @@ export function SessionFileRow({ file }: { file: SessionFile }) {
           </button>
           <button
             type="button"
+            className="btn btn-secondary btn-sm"
+            title="Share with a user, whole team, or globally in Library"
+            onClick={() => setShareOpen(true)}
+          >
+            <Icon name="share" size={13} /> Share
+          </button>
+          <button
+            type="button"
             className="btn btn-primary btn-sm"
             onClick={() => void downloadAuthenticatedFile(file.download_url, file.filename)}
           >
@@ -824,6 +844,8 @@ export function SessionFileRow({ file }: { file: SessionFile }) {
           </button>
         </div>
       </div>
+
+      <ShareResourceModal open={shareOpen} onClose={() => setShareOpen(false)} file={file} />
 
       {previewOpen ? (
         <div className="tab-panel-enter" style={{ borderTop: "1px solid var(--hairline-soft)", paddingTop: 12 }}>
@@ -867,14 +889,20 @@ export function ApprovalBanner({
         : "";
   const isPython = action.tool === "run_python_script";
   const isShell = action.tool === "run_shell_command";
+  const isWfGate = action.tool === "workflow_gate";
+  const isWfInput = isWfGate && String(action.arguments?.gate_mode || "") === "input";
   const shellName = typeof action.arguments.shell === "string" ? action.arguments.shell : "bash";
 
   const heading = isPending
-    ? isShell
-      ? `Approval required before running sandboxed ${shellName} command`
-      : isPython
-        ? "Approval required before running sandboxed Python script"
-        : "Approval required before ServiceNow write"
+    ? isWfInput
+      ? "Workflow paused — user input required to continue"
+      : isWfGate
+        ? "Workflow approval gate — human sign-off required"
+        : isShell
+          ? `Approval required before running sandboxed ${shellName} command`
+          : isPython
+            ? "Approval required before running sandboxed Python script"
+            : "Approval required before ServiceNow write"
     : `Action ${action.status}`;
 
   const payloadText =
@@ -1091,6 +1119,7 @@ function VisualizationStage({
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -1142,7 +1171,7 @@ function VisualizationStage({
         <div className="visualize-empty-orb" aria-hidden="true">
           <Icon name="layout" size={26} />
         </div>
-        <div className="visualize-empty-kicker">VISUALIZER AGENT · MERMAIDJS + GSAP</div>
+        <div className="visualize-empty-kicker">VISUALIZER AGENT · INTERACTIVE STUDIO</div>
         <h3 className="visualize-empty-title">Visualize This Solution</h3>
         <p className="visualize-empty-desc">
           Transform this solution into an interactive, animated visual tailored to your workflow — complete with Pfizer
@@ -1190,7 +1219,7 @@ function VisualizationStage({
     architecture: "Architecture Diagram",
     timeline: "Timeline Flow",
   };
-  const typeLabel = (visualType && labelMap[visualType]) || "MermaidJS + GSAP";
+  const typeLabel = (visualType && labelMap[visualType]) || "Interactive Visual";
 
   const liveView = (
     <div className={`visualize-live-wrap${fullscreen ? " is-fullscreen" : ""}`}>
@@ -1253,6 +1282,15 @@ function VisualizationStage({
             type="button"
             className="btn btn-secondary btn-sm"
             style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+            onClick={() => setShareOpen(true)}
+            title="Share this visualization with a user, team, or globally in Library"
+          >
+            <Icon name="share" size={13} /> Share
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ height: 30, padding: "0 10px", fontSize: 12 }}
             onClick={() => void downloadAuthenticatedFile(file.download_url, file.filename)}
           >
             <Icon name="download" size={13} /> HTML
@@ -1263,7 +1301,7 @@ function VisualizationStage({
       <div className="visualize-live-stage">
         {loading && !html ? (
           <div style={{ padding: 32, display: "flex", alignItems: "center", justifyContent: "center", gap: 10, color: "var(--slate)" }}>
-            <Icon name="loader" size={16} className="spin" /> Loading interactive MermaidJS + GSAP visualization…
+            <Icon name="loader" size={16} className="spin" /> Loading interactive visualization…
           </div>
         ) : error ? (
           <div style={{ padding: 24, color: "var(--coral-dark)", fontSize: 13 }}>{error}</div>
@@ -1281,14 +1319,34 @@ function VisualizationStage({
   );
 
   if (fullscreen && typeof document !== "undefined") {
-    return createPortal(
-      <div className="visualize-fullscreen-backdrop" role="dialog" aria-modal="true" aria-label={file.filename}>
-        {liveView}
-      </div>,
-      document.body,
+    return (
+      <>
+        {createPortal(
+          <div className="visualize-fullscreen-backdrop" role="dialog" aria-modal="true" aria-label={file.filename}>
+            {liveView}
+          </div>,
+          document.body,
+        )}
+        <ShareResourceModal
+          open={shareOpen}
+          onClose={() => setShareOpen(false)}
+          file={file}
+          resourceType="visualization"
+        />
+      </>
     );
   }
-  return liveView;
+  return (
+    <>
+      {liveView}
+      <ShareResourceModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        file={file}
+        resourceType="visualization"
+      />
+    </>
+  );
 }
 
 export function ResultView({
@@ -1602,6 +1660,50 @@ export function ResultView({
           {/* TAB 1: SOLUTION OVERVIEW — focused purely on the actionable formatted solution */}
           {tab === "Solution Overview" ? (
             <>
+              {turn.workflowSteps && turn.workflowSteps.length > 0 ? (
+                <div className="wf-progress-strip" aria-label="Workflow execution steps">
+                  {turn.workflowSteps.map((st, idx) => (
+                    <span key={`${st.node_id}-${idx}`} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {idx > 0 ? <span className="wf-progress-arrow">→</span> : null}
+                      <span
+                        className={`wf-progress-pill is-${
+                          st.status === "done" || st.status === "completed"
+                            ? "done"
+                            : st.status === "running"
+                              ? "running"
+                              : st.status === "approval" || st.status === "paused"
+                                ? "approval"
+                                : st.status === "skipped"
+                                  ? "skipped"
+                                  : "idle"
+                        }`}
+                      >
+                        <Icon
+                          name={
+                            st.status === "running"
+                              ? "loader"
+                              : st.status === "done" || st.status === "completed"
+                                ? "check"
+                                : st.status === "approval" || st.status === "paused"
+                                  ? "shield"
+                                  : "sliders"
+                          }
+                          size={11}
+                          className={st.status === "running" ? "spin" : undefined}
+                        />
+                        <span>{st.label}</span>
+                        {st.branch_taken ? (
+                          <span style={{ opacity: 0.75 }}>({st.branch_taken})</span>
+                        ) : null}
+                        {typeof st.duration_ms === "number" && st.duration_ms > 0 ? (
+                          <span style={{ opacity: 0.7 }}>{(st.duration_ms / 1000).toFixed(1)}s</span>
+                        ) : null}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+
               {turn.content ? (
                 <Suspense fallback={<p>{turn.content}</p>}>
                   <MarkdownBody content={turn.content} />

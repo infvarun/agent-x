@@ -1,201 +1,210 @@
-# Optimus — GitHub Copilot Selective Merge & Change Manifest
+# Optimus — Comprehensive GitHub Copilot Merge Guide (`82e47e6` → Latest)
 
-> **Git Baseline:** `82e47e6` (`origin/main` — *"Redesign Command Center with Solution Overview, Human in loop, and Visualizer Agent (MermaidJS + GSAP)"*)
-> **Delta Summary:** **27 modified files** + **11 net-new files/directories** (`+8,484 / -752` lines across tracked files, plus vendored skill & GSAP assets).
-> **Purpose:** Safely port ONLY the new improvements from this branch onto your Pfizer laptop codebase **without overriding** any Pfizer-specific changes (SSO/PingFed, Mule headers, provider keys, custom connectors, or local UI tweaks) you made after downloading the last zip.
-
----
-
-## 1. Recommended Safe Check-In & Merge Workflow
-
-> [!TIP]
-> **Push to a feature branch (or PR) instead of force-overwriting your Pfizer laptop branch:**
-> 1. Check in and push these changes from this machine (e.g., to `main` or a dedicated branch like `feat/optimus-v2-upgrades`).
-> 2. On your Pfizer laptop, fetch/pull that branch as a reference (e.g., `git fetch origin` or download the updated branch into a side-by-side folder) while keeping your Pfizer working branch checked out.
-> 3. Give GitHub Copilot the **Ready-to-Paste Copilot Prompt** in Section 5 along with this manifest so it surgically ports each module while preserving your local Pfizer edits.
+> **Baseline Commit Downloaded in Pfizer:** `82e47e6` (*"Redesign Command Center with Solution Overview, Human in loop, and Visualizer Agent (MermaidJS + GSAP)"*)
+> **Scope of This Guide:** Covers **ALL** changes made after `82e47e6` — both commit `0026a4e` (Modules 1–13) and the latest Agent Studio, Guardrails, Library, User Settings & Sandbox commit (Modules 14–20).
+> **Dependencies:** **ZERO** new `package.json` or `backend/pyproject.toml` dependencies were added since `82e47e6`.
+> **Goal:** Safely bring every new feature from this repo into your Pfizer codebase **without losing any Pfizer-specific changes** (Login/SSO, User Roles & User Management, Branding/UI, VoX Model Provider, or ServiceNow & Dynatrace integrations).
 
 ---
 
-## 2. Net-New Files & Directories (Zero Conflict Risk — Safe to Copy Directly)
+## 1. Pfizer-Protected Files (DO NOT OVERWRITE)
 
-These files did **not** exist at commit `82e47e6`. Unless you created identically named files on your Pfizer laptop, they can be copied directly:
+Good news: **none of the core auth, provider, or ServiceNow/Dynatrace integration files were modified since `82e47e6`!** Keep your Pfizer versions of these files **100% untouched**:
 
-| Path | Feature Module | Purpose |
+| Pfizer Customization Area | Protected Files (Keep Pfizer's Version 100% Untouched) |
+|---|---|
+| **Login, SSO / PingFed & Auth** | `backend/app/auth.py`, `backend/app/routers/auth.py`, `src/views/LoginView.tsx` |
+| **VoX Model Provider & Secrets** | `backend/app/harness/providers.py`, `backend/app/routers/providers.py`, `backend/providers.json`, `backend/providers.local.json`, `backend/.env`, `backend/app/config.py`, `src/components/ProviderSettingsModal.tsx` |
+| **ServiceNow & Dynatrace Integrations** | `backend/app/integrations/servicenow_rest.py`, `backend/app/integrations/servicenow_mock.py`, `backend/app/integrations/dynatrace_rest.py`, `backend/app/integrations/dynatrace_mock.py`, `backend/app/integrations/registry.py` |
+| **Seed Data & Local Env** | `backend/app/seed.py`, `.env`, `vite.config.ts` |
+
+### Integration Touchpoints Copilot MUST Verify Against Pfizer's Code
+1. **Auth / Role Helpers:** New and modified routers (`backend/app/routers/admin.py`, `backend/app/routers/agents.py`, `backend/app/routers/library.py`) import `get_current_user`, `is_admin_user`, `is_site_manager_user`, `require_admin`, `require_approver`, and `record_audit` from `backend/app/auth.py`. If Pfizer renamed or expanded any role check (e.g. custom RBAC roles), Copilot must adapt those imports/checks to Pfizer's `auth.py` rather than changing `auth.py`.
+2. **VoX Model Provider:** All new AI modules (`guardrails.py`, `browser_script_studio.py`, `workflow_runtime.py`, `vision_qa.py`) call `get_provider_registry().stream_chat(...)`. Verify `vision_qa.py` matches Pfizer's VoX vision API payload format (it supports both `/v1/responses` and `/v1/chat/completions`), and **preserve** any VoX headers/auth/routing logic in `backend/app/harness/model_routing.py` and `backend/app/harness/copilot_sdk_runtime.py`.
+3. **ServiceNow & Dynatrace:** Agent Studio's **Guided Connectors** (`src/components/studio/capabilityCatalog.ts`) are a pure UX layer over existing backend tool names (`list_incidents`, `get_incident`, `list_changes`, `add_work_note`, `list_dynatrace_problems`, `query_dynatrace_dql`, etc.). They do **not** modify any ServiceNow or Dynatrace integration code.
+
+---
+
+## 2. Recommended Safe Download & Merge Workflow
+
+1. Download or `git fetch` this latest commit into a **separate reference folder** (e.g. `../optimus-incoming`) alongside your Pfizer working repo.
+2. Create a fresh merge branch in your Pfizer repo first so you can always roll back cleanly:
+   ```bash
+   git checkout -b feat/merge-optimus-updates
+   ```
+3. Run the merge in **4 small, verifiable waves** using the Copilot prompt in **Section 7** (never ask Copilot to merge 60+ files in a single turn).
+4. After each wave, verify with `pnpm exec tsc --noEmit && pnpm run build` and `uv run pytest -q`.
+
+---
+
+## 3. Net-New Files & Directories (Safe to Copy Directly — Zero Conflict Risk)
+
+None of these files existed at `82e47e6`. Verify none exist locally with the same name, then copy them directly:
+
+### Backend (New Files & Vendored Assets)
+| Path | Module | Purpose |
 |---|---|---|
-| `backend/app/harness/vision_qa.py` | Module 8 (Vision Self-Critique) | Multimodal Vision QA Critic inspecting Playwright PNGs via `/v1/responses` or `/v1/chat/completions` |
-| `backend/app/harness/curated_skills_pack.py` | Module 4 (Curated Skills & `/slash`) | 4 curated skill packs, 27 `/slash` command definitions, Day-0 filtering, composer rotating hints |
-| `backend/app/harness/dynatrace_skill_pack.py` | Module 3 (Dynatrace 8.0.1 Skill) | Official Dynatrace 8.0.1 Grail & DQL skill pack seeder/upgrader |
-| `backend/app/harness/skill_creator_pack.py` | Module 2 (Skill Creator Studio) | Skill Creator global seed, deterministic `SKILL.md` validator (`validate_skill_files`), description optimizer |
-| `backend/app/harness/vendor/DrawSVGPlugin.min.js` | Module 5 (GSAP Motion Studio v2) | Vendored offline GSAP DrawSVG plugin for self-contained HTML decks |
-| `backend/app/harness/vendor/MotionPathPlugin.min.js` | Module 5 (GSAP Motion Studio v2) | Vendored offline GSAP MotionPath plugin for animated dataflow packets |
-| `backend/app/harness/vendor/curated_skills/` | Module 4 (Curated Skills) | Vendored markdown packages (`operations/`, `support/`, `humanize/`, `playground/`, `ai_engineering/`) |
-| `backend/app/harness/vendor/dynatrace/` | Module 3 (Dynatrace 8.0.1 Skill) | Vendored Dynatrace 8.0.1 progressive-disclosure skill references & prompts |
-| `backend/app/harness/vendor/skill-creator/` | Module 2 (Skill Creator Studio) | Vendored Skill Creator package (`SKILL.md`, eval scripts, references, viewer) |
-| `src/components/SkillHelpModal.tsx` | Module 4 (Skill Help & Discovery) | Searchable Help modal ("Know what skill to use") with examples & one-click "Try in chat" insertion |
-| `src/lib/skillBus.ts` | Module 4 (Skill Help & Discovery) | Lightweight event bus (`emitOpenSkillHelp`, `onOpenSkillHelp`, `emitComposerInsert`, `onComposerInsert`) |
+| `backend/app/harness/vision_qa.py` | M8 (Vision QA) | Multimodal Vision Self-Critique loop inspecting Playwright PNGs |
+| `backend/app/harness/curated_skills_pack.py` | M4 (Curated Skills) | 4 curated skill packs, 27 `/slash` commands, rotating composer hints |
+| `backend/app/harness/dynatrace_skill_pack.py` | M3 (Dynatrace Skill) | Official Dynatrace 8.0.1 Grail & DQL skill pack |
+| `backend/app/harness/skill_creator_pack.py` | M2 (Skill Creator) | Skill Creator global seed, `SKILL.md` validator & description optimizer |
+| `backend/app/harness/guardrails.py` | M14 (Guardrails) | Pfizer Workplace Scope guardrails engine (deterministic + optional LLM classifier) |
+| `backend/app/routers/library.py` | M15 (Shared Library) | `/api/library` CRUD, sharing with User / Team / Global, content & download endpoints |
+| `backend/app/harness/browser_script_studio.py` | M18 (Browsing Script) | Plain-English + TXT/CSV/Excel → Playwright script generator, live DOM fuzzy matcher, headless test & auto-fix |
+| `backend/app/harness/workflow_runtime.py` | M19 (Workflow Engine) | Phase 2 multi-step DAG validator, parallel `asyncio.gather`, If/Else branching, Approval/Input gates, Run History & AI Workflow Co-Builder |
+| `backend/app/harness/vendor/DrawSVGPlugin.min.js` | M5 (GSAP v2) | Offline GSAP DrawSVG plugin |
+| `backend/app/harness/vendor/MotionPathPlugin.min.js` | M5 (GSAP v2) | Offline GSAP MotionPath plugin |
+| `backend/app/harness/vendor/curated_skills/` | M4 (Curated Skills) | Vendored markdown skill packages (`operations/`, `support/`, `humanize/`, `playground/`, `ai_engineering/`) |
+| `backend/app/harness/vendor/dynatrace/` | M3 (Dynatrace Skill) | Vendored Dynatrace 8.0.1 skill references |
+| `backend/app/harness/vendor/skill-creator/` | M2 (Skill Creator) | Vendored Skill Creator package |
 
-*(Optional dev skill folder: `.agents/skills/skill-creator/` — workspace agent skill only, not required by the Optimus runtime.)*
-
----
-
-## 3. Feature-by-Feature Change Manifest (27 Modified Files)
-
-Use this breakdown to cherry-pick all 13 modules or select only the modules you want.
-
-### Module 1 — Home App Pulse & Landing Modernization
-- **`backend/app/routers/apps.py`**: Added `GET /api/my-apps/pulse` returning per-app incident/problem counts and configuration health across teams.
-- **`src/views/HomeView.tsx`**: Added live App Pulse summary strip, "Jump back in" conversation resume cards, quick sample SLA dashboard launcher, and refined chat-open vs idle layout.
-- **`src/types.ts`**: Added `AppPulseItem` type and `file_count` / `has_html` fields on `ConversationSummary`.
-
-### Module 2 — Skill Creator Global Seed, Validator & Description Optimizer
-- **`backend/app/harness/skill_creator_pack.py`** *(new)* + **`backend/app/harness/vendor/skill-creator/`** *(new)*.
-- **`backend/app/harness/skill_store.py`**: Auto-seeds global `skill-creator` package, supports `upgrade_if_version_differs`, and exposes validation/optimization helpers.
-- **`backend/app/routers/skills.py`**: Added `GET /api/skills/{skill_id}/validate` and `POST /api/skills/{skill_id}/optimize-description`.
-- **`src/components/SkillStudioPanel.tsx`**: Added **Validate** badge/panel and **Optimize Description** workflow in Skill Studio.
-
-### Module 3 — Dynatrace 8.0.1 Grail & DQL Skill Upgrade
-- **`backend/app/harness/dynatrace_skill_pack.py`** *(new)* + **`backend/app/harness/vendor/dynatrace/`** *(new)*.
-- **`backend/app/harness/skill_store.py`**: Auto-seeds/upgrades `dynatrace-grail-dql` to v8.0.1 with progressive-disclosure references.
-
-### Module 4 — Curated Enterprise Skills Pack, 27 `/slash` Commands & Help Modal
-- **`backend/app/harness/curated_skills_pack.py`** *(new)* + **`backend/app/harness/vendor/curated_skills/`** *(new)*.
-- **`backend/app/routers/skills.py`**: Added `GET /api/skills/commands` returning RBAC/Day-0-scoped slash commands and rotating composer hints.
-- **`src/components/SkillHelpModal.tsx`** *(new)* + **`src/lib/skillBus.ts`** *(new)*.
-- **`src/App.tsx`**: Added topbar **Help** button, featured **"Know what skill to use"** item in Mascot menu, and mounted `<SkillHelpModal>`.
-- **`src/components/Composer.tsx`**: Added live `/` slash-command autocomplete portal popover, active leading `/command` badge bar, rotating skill hints, and `onComposerInsert` subscription.
-- **`src/types.ts`**: Added `SlashSkillCommand` and `SlashCommandsPayload`.
-
-### Module 5 — GSAP Motion Studio v2.0 + Offline DrawSVG & MotionPath Plugins
-- **`backend/app/harness/vendor/DrawSVGPlugin.min.js`** *(new)* & **`MotionPathPlugin.min.js`** *(new)*.
-- **`backend/app/harness/gsap_vendor.py`**: Updated `gsap_inline_tag()` and HTML post-processor (`inline_vendor_scripts()`) to inline `DrawSVGPlugin` and `MotionPathPlugin` offline (zero CDN calls).
-- **`backend/app/harness/gsap_skill_pack.py`**: Upgraded `gsap-motion-studio` to `v2.0.0` with `references/keynote-deck-playbook.md` and `upgrade_if_version_differs: True`.
-
-### Module 6 — Animated Presentation Dataflow Engine & Fullscreen Preview Exit
-- **`backend/app/harness/presentation_builder.py`**:
-  - Added rich conceptual animated SVG dataflow layouts (`pipeline`, `hub`, `cause_effect`, `loop`) and topic-aware Slide 1 cover visual (`buildTopicCoverVisual`).
-  - Fixed inactive slide ghost-box leakage (`display: none` instead of `visibility: hidden`).
-  - Fixed invisible flat SVG connectors (`gradientUnits="userSpaceOnUse"`), protruding top card stripes (`<clipPath>`), SVG multi-line `<tspan>` text wrapping, and Dark Mode contrast tokens.
-  - Added `Escape` key `postMessage({ type: "optimus-exit-fullscreen" })` bridge.
-- **`src/components/HtmlPreviewPane.tsx`** & **`src/components/ResultView.tsx`**: Portaled fullscreen preview into `document.body` (`z-index: 1300`), added explicit `Exit Fullscreen [Esc]` button, and wired `Escape` + iframe `postMessage` listener.
-
-### Module 7 — MermaidJS + GSAP Visualizer Fixes
-- **`backend/app/harness/visual_builder.py`**:
-  - `_clean_mermaid()` now sanitizes `;` and `#` inside `sequenceDiagram` messages/notes so Mermaid 11 never throws `Syntax error in text`.
-  - Fixed GSAP entrance animation to animate `opacity` only on Mermaid SVG `.node` / `.actor` elements (never `clearProps: "transform"`, which previously erased Mermaid's `transform="translate(x,y)"` and collapsed nodes to `(0,0)`).
-  - Enabled `suppressErrorRendering: true`, removed orphan error SVGs, fixed `.diagram-stage` flex alignment, and surfaced `window.__OPTIMUS_MERMAID_ERROR__` transparently for QA.
-
-### Module 8 — Playwright DOM/SVG QA + Multimodal Vision Self-Critique Loop
-- **`backend/app/harness/vision_qa.py`** *(new)*: Multimodal Vision Critic (`run_vision_critique()`) inspecting up to 5 screenshots per verification pass.
-- **`backend/app/harness/browser_engine.py`**:
-  - Added `_run_visual_audit()` checking multi-slide presentations, SVG connectors, border distortion, text overflow, pairwise overlap, WCAG contrast, Mermaid syntax/bomb errors, and collapsed/clipped Mermaid nodes.
-  - Integrated `run_vision_critique()` into both `open_url()` and `click()` on local HTML previews.
-- **`backend/app/harness/copilot_sdk_runtime.py`**:
-  - Attached rendered PNGs directly to `ToolResult.binary_results_for_llm` (`ToolBinaryResult`) for vision-capable models.
-  - Added **Autonomous Continuation #0 (Mandatory Visual & Vision Self-Critique Gate)**: automatically intercepts and forces up to 2 fix-and-reverify passes whenever `verified_ok` is `false`.
-- **`src/types.ts`**: Added `VisualAuditIssue`, `VisionCritiqueSummary`, and `VisualAuditReport`.
-
-### Module 9 — Strict Approval Guard Enforcement + Batch Session Approval + Sticky Composer Approval Bar
-- **`backend/app/harness/copilot_sdk_runtime.py`**: Added `on_approval_pause` / `pause_for_approval` abort handling so write tools invoked by **delegated subagents** (`delegate_to_agent` or native subagents) immediately halt the parent turn, suppress post-approval streaming/tools, and wait for user approval. Added `"*"` wildcard support in `session_permissions`.
-- **`backend/app/harness/runtime.py`**: Fixed `_run_subagent` & `_run_loop` early-break on `pending_created`; updated `stream_action_decision()` to support `approve_all_pending` (resolves all pending actions and grants `"*"` + tool names for the session while keeping destructive commands blocked) and `reject_all_pending`.
-- **`backend/app/routers/chat.py`**: Added `approve_all_pending` and `reject_all_pending` to `DecideActionRequest`.
-- **`src/components/Composer.tsx`**: Added `.composer-approval-dock` sticky bar attached to the top of the Chat Input box with **Quick Approve**, **Approve All for Session**, **Deny**, count badge, and expandable **Inspect** payload preview.
-- **`src/views/HomeView.tsx`**, **`src/views/WorkspaceView.tsx`**, **`src/components/ResultView.tsx`**: Wired combined live + saved `pendingApprovalActions`, instant `action_resolved` upsert, batch options on `decideAction()`, and readable `"All non-destructive tools"` label for `"*"` session permission.
-
-### Module 10 — Composer UX Overhaul (Mode Selector, Model + Effort Selectors, Context Donut, Unified `+` Menu)
-- **`src/components/Composer.tsx`**:
-  - Converted `Ask | Plan | Agent` 3-button toggle into compact `.composer-mode-select` dropdown.
-  - Added **Model Selector** (`Auto` + provider-grouped chat models) and **Effort Selector** (`Auto`, `Low`, `Med`, `High`).
-  - Added **Context Window % SVG Donut Chart** right before `+` with live token estimate and threshold colors (Pfizer Blue / Amber / Coral).
-  - Replaced separate `/` and paperclip buttons with a single **`+`** button opening a popover for **Use a Skill (`/`)**, **Attach File or Screenshot**, and **Know what skill to use**.
-- **`src/views/HomeView.tsx`**: Scoped `History` button inside Composer to the Home idle screen only (`onOpenHistory={isChatOpen ? undefined : ...}`); added `effort` & `contextUsedTokens`.
-- **`src/views/WorkspaceView.tsx`** & **`src/App.tsx`**: Added `effort` (`ReasoningEffort`) state and passed `effort`, `onEffort`, `availableModels` (sorted with default provider first), and `contextUsedTokens`.
-- **`backend/app/harness/model_routing.py`**: Added `"auto"` and `"user_override"` handling in `resolve_task_model()`.
-- **`backend/app/routers/chat.py`**, **`backend/app/harness/runtime.py`**, **`backend/app/harness/copilot_sdk_runtime.py`**: Wired `reasoning_effort` end-to-end into Copilot SDK BYOK sessions (safely skipping incompatible `chat_completions` / non-thinking Ollama models).
-
-### Module 11 — Bold Markdown Fix & 10-Row Table Limit with Native CSV / `.xlsx` Export
-- **`backend/app/harness/agents.py`**: Replaced broken `**` regex in `clean_enterprise_markdown()` with balanced `_normalize_bold_spans()` so adjacent bold spans never eat spaces or break CommonMark (`**Check.**Have` → `**Check.** Have`).
-- **`backend/app/routers/chat.py`**: Added `POST /api/export/table-xlsx` generating Pfizer-styled `.xlsx` workbooks via `openpyxl`.
-- **`src/components/MarkdownBody.tsx`**: Added `normalizeMarkdownBold()` safeguard for existing messages, capped rendered tables at **10 rows** with a `"This table has N rows (showing first 10)..."` banner and **Download CSV** / **Download XLSX** buttons.
-
-### Module 12 — 8-Second Transient Mascot Status Speech Bubble
-- **`src/lib/mascotBus.ts`**: Added `MascotBubble`, `emitMascotStatus(text, tone, 8000)`, `dismissMascotStatus()`, and automatic `"I am working on it!"` / `"Completed working!"` announcements in `setMascotWorking()`.
-- **`src/App.tsx`**, **`src/views/HomeView.tsx`**, **`src/views/WorkspaceView.tsx`**: Rendered tiny floating `.mascot-status-bubble` directly below the topbar Mascot and emitted `"Please Approve"`, `"Approved — working on it!"`, `"Action denied"`, and error statuses.
-
-### Module 13 — Preview File Dropdown (Default Final Copy), Removed Visual Check Tab & 24h Screenshot Cleanup
-- **`src/components/HtmlPreviewPane.tsx`** & **`src/views/HomeView.tsx`**:
-  - Removed the `Visual Check` tab (keeping `Live Preview`, `HTML Source`, and the compact `Verified` pill).
-  - Replaced horizontal filename pills with a single Pfizer Blue file dropdown that deduplicates files and always selects the **final deliverable copy** by default (ranking scratch `*-check.html` files below it).
-- **`backend/app/harness/session_cleanup.py`**: Added `cleanup_expired_visual_checks(ttl_hours=24.0)` deleting `browser_step_*.png` files and `SessionFile(source="browser")` rows older than 1 day on startup and every cleanup cycle.
-- **`backend/tests/test_api.py`**: Added comprehensive regression tests covering all modules above.
+### Frontend (New Files)
+| Path | Module | Purpose |
+|---|---|---|
+| `src/components/SkillHelpModal.tsx` | M4 (Skill Help) | Searchable `/slash` skill guide modal ("Know what skill to use") |
+| `src/lib/skillBus.ts` | M4 (Skill Help) | Event bus for opening Skill Help & inserting prompts into Composer |
+| `src/lib/notifications.ts` | M17 (Notifications) | Browser desktop notification helper (`notifyIfUnfocused`) |
+| `src/components/GuardrailsPanel.tsx` | M14 (Guardrails) | Admin Dashboard Guardrails policy editor, live simulator & blocked/monitored audit log |
+| `src/components/PromptLibraryModal.tsx` | M17 (Prompt Gallery) | Categorized prompt gallery modal on Home & Command Center |
+| `src/components/ShareResourceModal.tsx` | M15 (Shared Library) | Share HTML decks/visuals/files with a teammate, team, or globally |
+| `src/views/LibraryView.tsx` | M15 (Shared Library) | Shared Library page (preview, filter, download, manage shares) |
+| `src/views/UserSettingsView.tsx` | M16 (User Settings) | Personal Settings hub (`Audit Log`, `My Teams`, `My Skills`, `My Custom Agents`) |
+| `src/views/AgentStudioView.tsx` | M18–M20 (Agent Studio) | Dual-mode visual whiteboard: Phase 1 Specialist Hub-and-Spoke + Phase 2 Multi-Step Workflows |
+| `src/components/studio/capabilityCatalog.ts` | M18 (Guided Connectors) | Intuitive Connectors & Simple Tools UX layer over existing backend tools |
+| `src/components/studio/CapabilityConfigEditor.tsx` | M18 (Guided Connectors) | Guided node config panels (e.g. ServiceNow Read-Only multi-queue chips & incident source) |
+| `src/components/studio/BrowserScriptStudioTab.tsx` | M18 (Browsing Script) | Full-tab Playwright Browsing Script builder, uploader, live test & one-click Auto-Fix |
+| `src/components/studio/WorkflowNodes.tsx` | M19 (Workflow Canvas) | Tactile calm-pastel workflow step cards with aligned `True`/`False` ports & live status pills |
+| `src/components/studio/WorkflowInspector.tsx` | M19 (Workflow Canvas) | Guided workflow step configurator, `{{variable}}` chips & Last Run Step I/O card |
+| `src/components/studio/workflowTemplates.ts` | M19 (Workflow Canvas) | 4 starter workflow templates, cycle check (`wouldCreateCycle`), and `autoLayoutWorkflowNodes` |
+| `src/components/studio/StudioEdge.tsx` | M20 (Edge Polish) | Smooth rounded-step workflow edges, silky bezier hub edges, crisp arrowheads & hover `×` disconnect |
 
 ---
 
-## 4. High-Conflict Files Watchlist (Merge Carefully on Pfizer Laptop)
+## 4. Complete Feature-by-Feature Manifest (Modules 1–20)
 
-> [!WARNING]
-> Do **NOT** blindly overwrite these files with `git checkout` if you edited them on your Pfizer laptop—merge by feature hunks instead:
-> - **Never overwrite local environment/secrets:** `backend/.env`, `backend/providers.json`, `backend/app/config.py`, `backend/app/auth.py` (Note: none of these 4 files were touched in this diff!).
-> - **Careful 3-way merge recommended:**
->   1. `src/App.tsx` (topbar Help button, Mascot bubble, `effort` state, sorted `availableModels`)
->   2. `src/index.css` (all new styles were appended cleanly near the bottom of the file, lines ~7200–8640 — very easy to append without colliding with earlier rules!)
->   3. `src/views/HomeView.tsx` & `src/views/WorkspaceView.tsx` (`pendingApprovalActions`, `decideAction` batch flags, `effort`, `contextUsedTokens`, Mascot status emits, App Pulse)
->   4. `src/components/Composer.tsx` (mode selector, model + effort selectors, context donut, unified `+` menu, sticky approval dock, `/` slash autocomplete)
->   5. `backend/app/harness/copilot_sdk_runtime.py` & `backend/app/harness/runtime.py` (delegated approval pause, `ToolBinaryResult` + Vision QA Continuation #0, `reasoning_effort`, batch `stream_action_decision`)
->   6. `backend/app/routers/chat.py` (`reasoning_effort`, `approve_all_pending`/`reject_all_pending`, `POST /api/export/table-xlsx`)
+### Batch A — Commit `0026a4e` (Modules 1–13)
+- **M1 — Home App Pulse & Landing:** `backend/app/routers/apps.py` (`GET /api/my-apps/pulse`), `src/types.ts` (`AppPulseItem`), `src/views/HomeView.tsx`.
+- **M2 — Skill Creator Validator & Optimizer:** `backend/app/harness/skill_store.py`, `backend/app/routers/skills.py` (`GET /{id}/validate`, `POST /{id}/optimize-description`), `src/components/SkillStudioPanel.tsx`.
+- **M3 — Dynatrace 8.0.1 Skill Pack:** `backend/app/harness/skill_store.py` auto-seeding/upgrading `dynatrace-grail-dql`.
+- **M4 — Curated Skills & 27 `/slash` Commands:** `backend/app/routers/skills.py` (`GET /api/skills/commands`), `src/components/Composer.tsx` (slash popover & rotating hints), `src/App.tsx` (SkillHelpModal).
+- **M5 — GSAP Motion Studio v2.0:** `backend/app/harness/gsap_vendor.py`, `backend/app/harness/gsap_skill_pack.py`.
+- **M6 — Animated Presentation Dataflow & Fullscreen Exit:** `backend/app/harness/presentation_builder.py`, `src/components/HtmlPreviewPane.tsx`, `src/components/ResultView.tsx`.
+- **M7 — Visualizer MermaidJS + GSAP Fixes:** `backend/app/harness/visual_builder.py` (Mermaid `;`/`#` sanitization, opacity-only GSAP animation, cleaner labels).
+- **M8 — Playwright DOM/SVG QA + Vision Self-Critique:** `backend/app/harness/browser_engine.py`, `backend/app/harness/copilot_sdk_runtime.py` (`ToolBinaryResult` PNGs + Continuation #0), `src/types.ts`.
+- **M9 — Hardened Approval Guard + Batch Session Approval + Sticky Composer Dock:** `backend/app/harness/copilot_sdk_runtime.py`, `backend/app/harness/runtime.py`, `backend/app/routers/chat.py` (`approve_all_pending`, `reject_all_pending`), `src/components/Composer.tsx`, `src/views/HomeView.tsx`, `src/views/WorkspaceView.tsx`, `src/components/ResultView.tsx`.
+- **M10 — Composer UX Overhaul:** Compact `Ask/Plan/Agent` dropdown, Model + Effort (`reasoning_effort`) selectors, Context Window % donut, unified `+` menu across `src/components/Composer.tsx`, `src/App.tsx`, `src/views/HomeView.tsx`, `src/views/WorkspaceView.tsx`, `backend/app/harness/model_routing.py`, `backend/app/routers/chat.py`, `backend/app/harness/runtime.py`, `backend/app/harness/copilot_sdk_runtime.py`.
+- **M11 — Bold Markdown Fix & 10-Row Table Cap + CSV/XLSX Export:** `backend/app/harness/agents.py` (`_normalize_bold_spans`), `backend/app/routers/chat.py` (`POST /api/export/table-xlsx`), `src/components/MarkdownBody.tsx`.
+- **M12 — 8-Second Transient Mascot Status Bubble:** `src/lib/mascotBus.ts`, `src/App.tsx`, `src/views/HomeView.tsx`, `src/views/WorkspaceView.tsx`.
+- **M13 — Preview File Dropdown & 24h Screenshot Cleanup:** `src/components/HtmlPreviewPane.tsx`, `backend/app/harness/session_cleanup.py` (`cleanup_expired_visual_checks`).
+
+### Batch B — Latest Commit (Modules 14–20)
+- **M14 — Pfizer Workplace Guardrails & Admin Controls:**
+  - `backend/app/harness/guardrails.py` *(new)*, `src/components/GuardrailsPanel.tsx` *(new)*.
+  - `backend/app/routers/admin.py`: Added `GET/PATCH /api/admin/guardrails` and `POST /api/admin/guardrails/test`.
+  - `backend/app/harness/runtime.py`: Pre-turn `evaluate_prompt_guardrail` check, system guardrail block injection, and `guardrail.blocked` / `guardrail.monitored` audit logging.
+  - `src/views/AdminDashboardView.tsx`: Added **Guardrails** tab.
+- **M15 — Shared Library (Presentations, Visuals & Files):**
+  - `backend/app/models.py`: Added `SharedResource` table (`sharedresource`).
+  - `backend/app/routers/library.py` *(new)*, `backend/app/main.py` (mounts `library.router`), `.gitignore` (`backend/shared_library/`).
+  - `src/views/LibraryView.tsx` *(new)*, `src/components/ShareResourceModal.tsx` *(new)*, `src/components/AppRail.tsx` (**Library** button), `src/components/HtmlPreviewPane.tsx` & `src/components/ResultView.tsx` (**Share** button).
+- **M16 — Personal User Settings & Approval-Gated Custom Agents RBAC:**
+  - `backend/app/models.py` & `backend/app/db.py`: Added `visibility`, `approval_status`, `created_by_user_id`, `canvas_config` to `AgentDefinition` and `agent_id` to `ApprovalRequest` (`request_type="agent_global"`).
+  - `backend/app/routers/admin.py` & `src/components/ApprovalsPanel.tsx`: Added `agent_global` approval queue filtering & Admin-only approve/reject handling.
+  - `src/views/UserSettingsView.tsx` *(new)* & `src/App.tsx`: Unified **Settings** screen (`Audit Log`, `My Teams`, `My Skills`, `My Custom Agents`).
+- **M17 — Hardened Per-Session Python `.venv` Sandbox, Prompt Gallery, Notification Bell & Desktop Alerts:**
+  - `backend/app/harness/python_sandbox.py`, `backend/app/harness/tools.py`, `backend/app/harness/runtime.py`, `backend/app/harness/agents.py`: Strict session-folder jail, `filename` execution for saved `.py` files, and approval-gated `install_sandbox_packages` into per-session `.venv`.
+  - `src/components/PromptLibraryModal.tsx` *(new)* wired into `src/views/HomeView.tsx` and `src/views/WorkspaceView.tsx`.
+  - `src/lib/notifications.ts` *(new)* wired into `src/lib/mascotBus.ts` and `src/components/Composer.tsx`; Topbar Notification Bell (`bell` icon in `src/components/Icons.tsx`) in `src/App.tsx`; standardized `.btn-back` across `AppConfigView.tsx`, `AppSetupView.tsx`, `TeamSetupView.tsx`, `App.tsx`.
+- **M18 — Agent Studio Phase 1 & 1.5 (Miro-Inspired Pfizer Blue Whiteboard, Guided Connectors & Playwright Browsing Script Tab):**
+  - `backend/app/routers/agents.py`: Added `GET /api/agents/mine`, `POST /api/agents/studio/generate`, `scope=studio` skill filtering (`STUDIO_EXCLUDED_SKILLS`), and 4 `/api/agents/studio/browser-script/*` endpoints (`generate`, `parse`, `test`, `refine`).
+  - `backend/app/harness/browser_script_studio.py` *(new)*, `src/views/AgentStudioView.tsx` *(new)*, `src/components/studio/capabilityCatalog.ts`, `CapabilityConfigEditor.tsx`, `BrowserScriptStudioTab.tsx` *(new)*, `src/components/AppRail.tsx` (**Studio** rail button).
+- **M19 — Agent Studio Phase 2 (Multi-Step Visual Workflows, Parallel Fan-Out, If/Else Branching, Approval/Input Gates & Run History Replay):**
+  - `backend/app/models.py`: Added `WorkflowRun` (`workflowrun`) and `WorkflowStepRun` (`workflowsteprun`) tables.
+  - `backend/app/harness/workflow_runtime.py` *(new)*, `backend/app/harness/agents.py` (`kind == "workflow"` RBAC), `backend/app/routers/agents.py` (`POST /studio/validate-workflow`, `POST /studio/generate-workflow`, `GET /{id}/workflow-runs`), `backend/app/routers/chat.py` (routes `kind == "workflow"` to `stream_workflow_turn` and `workflow_gate` to `stream_workflow_resume`).
+  - `src/components/studio/WorkflowNodes.tsx`, `WorkflowInspector.tsx`, `workflowTemplates.ts` *(new)*, `src/views/AgentStudioView.tsx`, `src/components/Composer.tsx` (`Workflows (Flow)` optgroup + inline gate input), `src/components/ResultView.tsx` & `src/views/WorkspaceView.tsx` (horizontal `wf-progress-strip` + `workflow_gate` approval heading).
+- **M20 — Refined Studio Edges, Ports & Spacing:**
+  - `src/components/studio/StudioEdge.tsx` *(new)*: Rounded-step workflow edges (`18px` radius), bezier hub edges, crisp arrowheads, hover `×` disconnect button, aligned `True`/`False` condition port rows, and wider `356px` column spacing.
 
 ---
 
-## 5. Ready-to-Paste Prompt for GitHub Copilot on Your Pfizer Laptop
+## 5. High-Conflict Files Watchlist (Surgical 3-Way Merge Only)
 
-Copy and paste the prompt below into GitHub Copilot Chat on your Pfizer laptop (along with this file or the incoming branch/commit SHA):
+Do **NOT** blindly overwrite these files in your Pfizer repo — tell Copilot to merge ONLY the specific hunks while preserving all Pfizer customizations:
+
+| File | What Pfizer Likely Customized (KEEP) | What to Merge From Incoming |
+|---|---|---|
+| `backend/app/routers/admin.py` | User management endpoints, role assignment, Pfizer RBAC checks | `agent_global` approval handling in `_serialize_approval` / `list_approvals` / `decide_approval` + bottom Guardrails routes (`/admin/guardrails*`) |
+| `backend/app/routers/agents.py` & `backend/app/harness/agents.py` | Custom role/visibility checks if modified | `visibility`/`approval_status`/`canvas_config`/`kind="workflow"`, `STUDIO_EXCLUDED_SKILLS`, `/mine`, `/studio/*`, `/{id}/workflow-runs`, `install_sandbox_packages`, `_normalize_bold_spans` |
+| `backend/app/routers/chat.py` | Custom auth/headers/context if modified | `studio_test`, `reasoning_effort`, `approve_all_pending`/`reject_all_pending`, `POST /api/export/table-xlsx`, `stream_workflow_turn` / `stream_workflow_resume` hooks |
+| `backend/app/harness/copilot_sdk_runtime.py` & `model_routing.py` | **VoX provider BYOK config, custom headers, model mapping** | `reasoning_effort`, delegated subagent `on_approval_pause`, `ToolBinaryResult` PNG vision feedback, Vision QA Continuation #0, `"auto"`/`"user_override"` routing |
+| `backend/app/harness/runtime.py` | Custom system prompt/branding or role checks | Guardrail pre-check + system block, subagent approval early-break, batch `stream_action_decision`, `install_sandbox_packages` prompt guidance |
+| `backend/app/models.py` & `backend/app/db.py` | Any Pfizer-added User/Role columns | New columns on `AgentDefinition` & `ApprovalRequest`, `_ensure_schema_columns()` entries, and new `WorkflowRun`, `WorkflowStepRun`, `SharedResource` tables |
+| `src/App.tsx` | **Pfizer branding/logo, Login/SSO flow, custom User role checks/menus** | Views (`agent-studio`, `library`, `settings`), `SkillHelpModal`, Mascot status bubble, Topbar Notification Bell, `effort` state, `AppRail` callbacks (`onOpenLibrary`, `onOpenAgentStudio`) |
+| `src/views/AdminDashboardView.tsx` | **Pfizer User Management tab & role controls** | Add `"guardrails"` tab (`<GuardrailsPanel />`) — do NOT touch Users/Roles tab |
+| `src/views/HomeView.tsx` & `src/views/WorkspaceView.tsx` | **Pfizer branding, landing copy, ServiceNow/Dynatrace cards** | Sticky approval dock wiring, `effort`, `contextUsedTokens`, Mascot status emits, `PromptLibraryModal`, `workflowSteps` progress strip |
+| `src/components/Composer.tsx` | Any Pfizer UI/model label tweaks | Compact mode dropdown, Model + Effort selectors, Context % donut, unified `+` menu, `/` slash picker, sticky Approval Dock (with `workflow_gate` input), `Workflows (Flow)` optgroup |
+| `src/components/ResultView.tsx` & `HtmlPreviewPane.tsx` | Any Pfizer branding/export tweaks | Fullscreen portal + `Esc` exit, final-copy file dropdown, `ShareResourceModal`, `workflowSteps` progress strip, `workflow_gate` heading |
+| `src/index.css` | **Pfizer brand tokens, login/topbar/UI overrides** | Keep all Pfizer CSS rules intact; append the new feature CSS blocks at the bottom (Agent Studio, Workflow nodes/edges, Browsing Script, Guardrails, Library, Notification Bell, Mascot bubble, `.btn-back`) |
+
+---
+
+## 6. Database & Runtime Checklist (PostgreSQL & SQLite Safe)
+
+- **Schema Migrations:** `backend/app/db.py` (`_ensure_schema_columns`) automatically runs idempotent `ALTER TABLE ... ADD COLUMN` statements on startup for both SQLite and PostgreSQL, and `SQLModel.metadata.create_all(engine)` creates the 3 new tables (`workflowrun`, `workflowsteprun`, `sharedresource`). No manual SQL migration is required.
+- **New Storage Folder:** `backend/shared_library/` is created automatically by `backend/app/routers/library.py` and ignored in `.gitignore`.
+- **Zero New Dependencies:** All new features use libraries already in `package.json` (`@xyflow/react`, `swr`, `react`) and `backend/pyproject.toml` (`openpyxl`, `playwright`, `sqlmodel`, `fastapi`).
+
+---
+
+## 7. Ready-to-Paste Master Prompt for GitHub Copilot (Pfizer Laptop)
+
+Paste this prompt into GitHub Copilot Chat in your Pfizer workspace (replace `<INCOMING_PATH_OR_BRANCH>` with the downloaded folder path or git branch/commit):
 
 ```text
-I have local Pfizer-specific changes in my current workspace that MUST be preserved (never overwrite my auth/SSO, Mule/proxy headers, provider config, custom connectors, or local UI tweaks).
+I am merging new Optimus features from `<INCOMING_PATH_OR_BRANCH>` (which diverged from baseline commit `82e47e6`) into my current Pfizer working branch.
 
-I want you to selectively port ONLY the new feature modules from commit/branch `<NEW_BRANCH_OR_COMMIT>` (compared against base commit `82e47e6`) into my current working branch using the manifest below:
+CRITICAL — PRESERVE ALL PFIZER-SPECIFIC CHANGES:
+Since `82e47e6`, I made extensive Pfizer-specific changes in my current branch for:
+- User roles, Login/SSO, and User Management
+- Pfizer branding and custom UI tweaks
+- VoX Model Provider configuration & routing
+- ServiceNow and Dynatrace integrations
 
-1. Copy all net-new files directly (verify none exist locally first):
-   - backend/app/harness/vision_qa.py
-   - backend/app/harness/curated_skills_pack.py
-   - backend/app/harness/dynatrace_skill_pack.py
-   - backend/app/harness/skill_creator_pack.py
-   - backend/app/harness/vendor/DrawSVGPlugin.min.js
-   - backend/app/harness/vendor/MotionPathPlugin.min.js
-   - backend/app/harness/vendor/curated_skills/
-   - backend/app/harness/vendor/dynatrace/
-   - backend/app/harness/vendor/skill-creator/
-   - src/components/SkillHelpModal.tsx
-   - src/lib/skillBus.ts
+STRICT RULES:
+1. NEVER overwrite or modify these Pfizer-owned files:
+   - backend/app/auth.py, backend/app/routers/auth.py, src/views/LoginView.tsx
+   - backend/app/harness/providers.py, backend/app/routers/providers.py, backend/providers.json, backend/providers.local.json, backend/.env, backend/app/config.py, src/components/ProviderSettingsModal.tsx
+   - backend/app/integrations/* (ServiceNow & Dynatrace connectors)
+   - backend/app/seed.py
+2. Read `CHANGELOG_MERGE_GUIDE.md` from `<INCOMING_PATH_OR_BRANCH>` first.
+3. Before editing any modified file, compare my local file against `82e47e6` so you can see my Pfizer edits, and merge ONLY the new feature hunks without reverting my Pfizer changes.
+4. If any incoming router/component calls auth/role helpers (e.g. `is_admin_user`, `is_site_manager_user`, `require_approver`) or VoX model calls (`vision_qa.py`, `model_routing.py`, `copilot_sdk_runtime.py`), adapt the incoming code to match my Pfizer implementation — never weaken or replace my Pfizer auth/VoX code.
+5. In `src/index.css`, keep all my Pfizer branding/theme/layout rules intact and only append/merge the new feature CSS classes.
 
-2. Surgically merge ONLY the new hunks (do NOT drop or revert my existing local edits) for these modified files:
-   - Backend:
-     * backend/app/harness/agents.py (_normalize_bold_spans fix)
-     * backend/app/harness/browser_engine.py (_run_visual_audit + Mermaid/Vision QA integration)
-     * backend/app/harness/copilot_sdk_runtime.py (delegated approval pause, reasoning_effort, ToolBinaryResult PNG vision feedback, Vision QA Continuation #0)
-     * backend/app/harness/runtime.py (subagent approval break, batch approve_all_pending/reject_all_pending + '*' session permission, reasoning_effort)
-     * backend/app/harness/session_cleanup.py (24h cleanup_expired_visual_checks)
-     * backend/app/harness/visual_builder.py (Mermaid ';' sanitizer, opacity-only GSAP animation, error cleanup)
-     * backend/app/harness/presentation_builder.py (dataflow SVG diagrams, clipPath/gradient/tspan fixes, fullscreen Escape bridge)
-     * backend/app/harness/gsap_vendor.py & gsap_skill_pack.py (DrawSVG/MotionPath offline inline + v2.0.0 playbook)
-     * backend/app/harness/model_routing.py ('auto' + 'user_override')
-     * backend/app/harness/skill_store.py & tools.py (curated/dynatrace/skill-creator seeds & tools)
-     * backend/app/routers/chat.py (reasoning_effort, approve_all_pending/reject_all_pending, POST /api/export/table-xlsx)
-     * backend/app/routers/skills.py (GET /commands, GET /{id}/validate, POST /{id}/optimize-description)
-     * backend/app/routers/apps.py (GET /my-apps/pulse)
-   - Frontend:
-     * src/types.ts (ReasoningEffort, VisualAuditReport/VisionCritiqueSummary, SlashCommandsPayload, AppPulseItem)
-     * src/lib/mascotBus.ts (8-second transient MascotBubble status bus)
-     * src/components/MarkdownBody.tsx (normalizeMarkdownBold + 10-row table cap + CSV/XLSX download)
-     * src/components/HtmlPreviewPane.tsx (fullscreen portal + Esc exit, removed Visual Check tab, single final-copy file dropdown)
-     * src/components/Composer.tsx (compact Ask/Plan/Agent dropdown, Model + Effort selectors, Context % donut chart, unified '+' menu, sticky Approval Guard dock, '/' slash picker)
-     * src/components/ResultView.tsx (fullscreen exit + '*' session permission label)
-     * src/components/SkillStudioPanel.tsx (Validate & Optimize Description)
-     * src/App.tsx (Help button, SkillHelpModal, Mascot status bubble, effort state, sorted models)
-     * src/views/HomeView.tsx & src/views/WorkspaceView.tsx (sticky approval wiring, effort, contextUsedTokens, Mascot status triggers, App Pulse, Home-only History button)
-     * src/index.css (append new CSS blocks without removing my local styles)
+EXECUTE IN 4 SAFE WAVES (pause and ask me to confirm after each wave):
 
-Rules:
-- Show me a plan first listing any files that have local changes on my branch so we resolve each conflict cleanly.
-- Never touch backend/.env, backend/providers.json, backend/app/auth.py, or backend/app/config.py.
-- After merging, run `pnpm exec tsc --noEmit && pnpm run build` and `uv run pytest -q` to verify everything compiles and passes.
+- **Wave 1 (Zero-Conflict New Files & Schema):**
+  1. Copy all net-new backend & frontend files and vendored assets listed in Section 3 of `CHANGELOG_MERGE_GUIDE.md` (verify none collide locally first).
+  2. Merge `backend/app/models.py`, `backend/app/db.py`, `backend/app/main.py`, and `.gitignore`.
+  3. Verify `uv run python -c "from app.main import create_app; create_app()"` succeeds.
+
+- **Wave 2 (Backend Harness & Routers):**
+  Surgically merge hunks into:
+  - `backend/app/harness/`: `agents.py`, `browser_engine.py`, `copilot_sdk_runtime.py`, `gsap_skill_pack.py`, `gsap_vendor.py`, `model_routing.py`, `presentation_builder.py`, `python_sandbox.py`, `runtime.py`, `session_cleanup.py`, `skill_store.py`, `tools.py`, `visual_builder.py`
+  - `backend/app/routers/`: `admin.py` (preserve my User Management endpoints!), `agents.py`, `apps.py`, `chat.py`, `skills.py`
+  Run `uv run pytest -q` (focusing on core + new tests) and report any failures.
+
+- **Wave 3 (Frontend Types, Shared Components & Styles):**
+  Surgically merge hunks into:
+  - `src/types.ts`, `src/lib/mascotBus.ts`, `src/components/Icons.tsx`
+  - `src/components/`: `AppRail.tsx`, `ApprovalsPanel.tsx`, `Composer.tsx`, `HtmlPreviewPane.tsx`, `MarkdownBody.tsx`, `ResultView.tsx`, `SkillStudioPanel.tsx`
+  - `src/index.css` (append new feature styles without overriding my Pfizer branding/UI rules)
+
+- **Wave 4 (Frontend Views & Final Verification):**
+  Surgically merge hunks into:
+  - `src/App.tsx` (preserve my Pfizer branding, login flow & role logic; wire `agent-studio`, `library`, `settings`, `SkillHelpModal`, Notification Bell, Mascot bubble, `effort`)
+  - `src/views/`: `AdminDashboardView.tsx` (add Guardrails tab only — keep my Users/Roles tab!), `HomeView.tsx`, `WorkspaceView.tsx`, `AppConfigView.tsx`, `AppSetupView.tsx`, `TeamSetupView.tsx`
+  Run `pnpm exec tsc --noEmit && pnpm run build` and `uv run pytest -q`, and summarize any manual checks needed for VoX, SSO/roles, ServiceNow, and Dynatrace.
+
+Start by reading `CHANGELOG_MERGE_GUIDE.md` and inspecting my local `git diff 82e47e6 --stat` so you can present a conflict-aware plan for Wave 1.
 ```

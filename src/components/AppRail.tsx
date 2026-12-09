@@ -20,6 +20,8 @@ export function AppRail({
   onLoad,
   onConfigure,
   onAddApp,
+  onOpenLibrary,
+  onOpenAgentStudio,
 }: {
   apps: TeamApp[];
   activeAppId: number | null;
@@ -27,6 +29,8 @@ export function AppRail({
   onLoad: (app: TeamApp) => void;
   onConfigure: (app: TeamApp) => void;
   onAddApp: () => void;
+  onOpenLibrary?: () => void;
+  onOpenAgentStudio?: () => void;
 }) {
   const [hoveredId, setHoveredId] = useState<number | null>(null);
   const [cardTop, setCardTop] = useState<number>(88);
@@ -95,7 +99,7 @@ export function AppRail({
     };
   }, [hoveredId]);
 
-  if (apps.length === 0) return null;
+  if (apps.length === 0 && !onOpenLibrary && !onOpenAgentStudio) return null;
 
   const prod = hoveredApp?.config?.Production;
   const hoveredTone = hoveredApp
@@ -104,12 +108,50 @@ export function AppRail({
 
   return (
     <>
-      <aside
-        ref={railRef}
-        className="app-rail"
-        aria-label="Onboarded applications"
-        onMouseLeave={scheduleClose}
-      >
+      <div className="left-dock-stack">
+        {onOpenLibrary ? (
+          <button
+            type="button"
+            className="library-dock-btn"
+            aria-label="Open Shared Library"
+            title="Shared Library — Presentations, Visualizations & Files"
+            onClick={() => {
+              setHoveredId(null);
+              onOpenLibrary();
+            }}
+          >
+            <span className="library-dock-icon">
+              <Icon name="book" size={16} />
+            </span>
+            <span className="library-dock-label">Library</span>
+          </button>
+        ) : null}
+
+        {onOpenAgentStudio ? (
+          <button
+            type="button"
+            className="library-dock-btn"
+            aria-label="Open Agent Studio Canvas"
+            title="Agent Studio — Visual Canvas Custom Agent Builder"
+            onClick={() => {
+              setHoveredId(null);
+              onOpenAgentStudio();
+            }}
+          >
+            <span className="library-dock-icon">
+              <Icon name="sparkle" size={16} />
+            </span>
+            <span className="library-dock-label">Studio</span>
+          </button>
+        ) : null}
+
+        {apps.length > 0 ? (
+          <aside
+            ref={railRef}
+            className="app-rail"
+            aria-label="Onboarded applications"
+            onMouseLeave={scheduleClose}
+          >
         <div className="app-rail-header" title={`${apps.length} onboarded application${apps.length === 1 ? "" : "s"}`}>
           <span className="app-rail-label">Apps</span>
           <span className="app-rail-count">{apps.length}</span>
@@ -170,7 +212,9 @@ export function AppRail({
             </div>
           </>
         ) : null}
-      </aside>
+          </aside>
+        ) : null}
+      </div>
 
       {/* Smooth Hover Flyout App Card (sibling of transformed dock for exact viewport positioning) */}
       {hoveredApp ? (

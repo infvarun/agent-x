@@ -3,7 +3,6 @@ import useSWR, { useSWRConfig } from "swr";
 import { apiGet, apiRequest, apiUploadForm, formatRelativeTime, streamSSE } from "../api";
 import type {
   AgentActivityItem,
-  AppPulseItem,
   ApprovalDecision,
   Artifact,
   BrowserFrameData,
@@ -31,29 +30,9 @@ import { HomeAmbientBackdrop } from "../components/HomeAmbientBackdrop";
 import { HtmlPreviewPane } from "../components/HtmlPreviewPane";
 import { Icon } from "../components/Icons";
 import { Modal } from "../components/Modal";
+import { PromptLibraryModal } from "../components/PromptLibraryModal";
 import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
 import { emitMascotStatus, setMascotWorking } from "../lib/mascotBus";
-
-const SAMPLE_SLA_CSV = `Quarter,Region,Service,Availability_Pct,MTTR_Mins,Incidents_P1,Incidents_P2,SLA_Target_Pct,CSAT_Score
-Q1 2026,North America,Order Portal,99.94,18,1,5,99.90,4.7
-Q1 2026,Europe,Order Portal,99.91,24,1,7,99.90,4.5
-Q1 2026,APAC,Order Portal,99.96,15,0,3,99.90,4.8
-Q1 2026,North America,Analytics Hub,99.82,36,2,9,99.85,4.2
-Q1 2026,Europe,Analytics Hub,99.89,27,1,6,99.85,4.4
-Q1 2026,APAC,Analytics Hub,99.93,19,0,4,99.85,4.6
-Q2 2026,North America,Order Portal,99.97,14,0,4,99.90,4.8
-Q2 2026,Europe,Order Portal,99.95,19,0,5,99.90,4.7
-Q2 2026,APAC,Order Portal,99.98,12,0,2,99.90,4.9
-Q2 2026,North America,Analytics Hub,99.91,22,1,5,99.85,4.6
-Q2 2026,Europe,Analytics Hub,99.94,18,0,4,99.85,4.7
-Q2 2026,APAC,Analytics Hub,99.96,16,0,3,99.85,4.8
-Q3 2026,North America,Identity Gateway,99.99,9,0,2,99.95,4.9
-Q3 2026,Europe,Identity Gateway,99.97,13,0,3,99.95,4.8
-Q3 2026,APAC,Identity Gateway,99.98,11,0,1,99.95,4.9
-Q3 2026,North America,Data Exchange,99.88,29,1,6,99.90,4.4
-Q3 2026,Europe,Data Exchange,99.92,21,0,4,99.90,4.6
-Q3 2026,APAC,Data Exchange,99.95,17,0,3,99.90,4.7
-`;
 import {
   ApprovalBanner,
   BrowserFrameViewer,
@@ -536,8 +515,8 @@ export function HomeView({
   const [prompt, setPrompt] = useState("");
   const [activeConvId, setActiveConvId] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [promptGalleryOpen, setPromptGalleryOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(true);
-  const [showAllApps, setShowAllApps] = useState(false);
   const [activeHtmlFileId, setActiveHtmlFileId] = useState<number | null>(null);
   const [previewRevision, setPreviewRevision] = useState(0);
   const splitSidebar = useResizableSidebar({
@@ -551,12 +530,11 @@ export function HomeView({
 
   const isFirstComer = user.has_approved_team === false && !user.is_admin;
   void onOpenTeamOnboarding;
+  void onOpenAppOnboarding;
+  void onConfigureApp;
+  void onOpenWorkspace;
+  void selectedApp;
   const { data: featureFlags } = useSWR<FeatureFlagItem[]>("/api/features", apiGet);
-  const { data: appPulse } = useSWR<AppPulseItem[]>(
-    !isFirstComer ? "/api/my-apps/pulse" : null,
-    apiGet,
-    { refreshInterval: 60000, revalidateOnFocus: true },
-  );
   const dashboardStudioEnabled =
     (featureFlags?.find((f) => f.key === "first_comer_dashboard_studio")?.enabled ?? true) || !isFirstComer;
   const codeSandboxEnabled =
@@ -1070,8 +1048,8 @@ export function HomeView({
     if (quickUploadRef.current) quickUploadRef.current.value = "";
   }
 
-  function focusComposerWith(prefill: string) {
-    onMode("Agent");
+  function focusComposerWith(prefill: string, targetMode: CopilotMode = "Agent") {
+    onMode(targetMode);
     setPrompt(prefill);
     window.setTimeout(() => {
       const ta = composerShellRef.current?.querySelector<HTMLTextAreaElement>("textarea");
@@ -1082,36 +1060,9 @@ export function HomeView({
     }, 30);
   }
 
-  function launchSampleSlaDashboard() {
-    const sampleFile = new File([SAMPLE_SLA_CSV], "sample-quarterly-sla-metrics.csv", { type: "text/csv" });
-    onMode("Agent");
-    void sendHomePrompt(
-      "Build `dashboard.html` from `sample-quarterly-sla-metrics.csv` using `generate_html_dashboard` with key SLA insights, then visually verify `dashboard.html` via `browser_open` to confirm 0 console errors.",
-      [sampleFile],
-    );
-  }
-
   const hourNow = new Date().getHours();
   const timeGreeting = hourNow < 12 ? "Good morning" : hourNow < 18 ? "Good afternoon" : "Good evening";
   const firstName = user.name.split(" ")[0] || "there";
-
-  const pulseItems = appPulse ?? [];
-  const visiblePulseApps = showAllApps ? pulseItems : pulseItems.slice(0, 4);
-  const multiTeamPulse = useMemo(() => new Set(pulseItems.map((p) => p.team_id)).size > 1, [pulseItems]);
-  const totalOpenProblems = pulseItems.reduce((acc, p) => acc + p.open_problems, 0);
-  const totalCriticalIncidents = pulseItems.reduce((acc, p) => acc + p.critical_incidents, 0);
-  const totalOpenIncidents = pulseItems.reduce((acc, p) => acc + p.open_incidents, 0);
-  const primaryAlertApp = useMemo(
-    () =>
-      [...pulseItems]
-        .filter((p) => p.configured && p.approval_status === "approved")
-        .sort(
-          (a, b) =>
-            b.critical_incidents * 10 + b.open_problems * 5 + b.open_incidents -
-            (a.critical_incidents * 10 + a.open_problems * 5 + a.open_incidents),
-        )[0] ?? null,
-    [pulseItems],
-  );
 
   // Top 3 conversations for "Jump back in" (pinned first, then most recently updated)
   const resumeConvs = useMemo(() => {
@@ -1212,27 +1163,6 @@ export function HomeView({
               <span>
                 {timeGreeting}, <strong>{firstName}</strong>
               </span>
-              {!isFirstComer && pulseItems.length > 0 ? (
-                totalCriticalIncidents > 0 || totalOpenProblems > 0 ? (
-                  <button
-                    type="button"
-                    className="home-status-pill is-alert"
-                    onClick={() => primaryAlertApp && onOpenWorkspace(primaryAlertApp.app)}
-                    title={primaryAlertApp ? `Open ${primaryAlertApp.name} Command Center` : undefined}
-                  >
-                    <span className="home-status-dot" />
-                    {totalOpenProblems > 0
-                      ? `${totalOpenProblems} active alert${totalOpenProblems === 1 ? "" : "s"}`
-                      : `${totalCriticalIncidents} priority incident${totalCriticalIncidents === 1 ? "" : "s"}`}
-                    {totalOpenIncidents > 0 ? ` · ${totalOpenIncidents} open` : ""}
-                  </button>
-                ) : (
-                  <span className="home-status-pill is-healthy">
-                    <span className="home-status-dot" />
-                    {pulseItems.length} app{pulseItems.length === 1 ? "" : "s"} healthy
-                  </span>
-                )
-              ) : null}
             </div>
 
             <h1>
@@ -1264,17 +1194,23 @@ export function HomeView({
                   <button
                     type="button"
                     className="starter-chip is-icon is-teal"
-                    onClick={launchSampleSlaDashboard}
+                    onClick={() =>
+                      focusComposerWith(
+                        "Build an animated interactive HTML operations dashboard (`dashboard.html`) showcasing quarterly service availability, MTTR trends, P1/P2 incident counts by region, and SLA compliance with interactive filters and visual verification.",
+                        "Agent",
+                      )
+                    }
                   >
-                    <Icon name="layout" size={13} /> Try sample dashboard
+                    <Icon name="layout" size={13} /> Sample dashboard
                   </button>
                 ) : null}
                 <button
                   type="button"
                   className="starter-chip is-icon"
                   onClick={() =>
-                    void sendHomePrompt(
+                    focusComposerWith(
                       "Explain how Optimus works, how to create or join a team, how app onboarding and configuration work, and who to contact for approvals.",
+                      "Ask",
                     )
                   }
                 >
@@ -1284,7 +1220,10 @@ export function HomeView({
                   type="button"
                   className="starter-chip is-icon"
                   onClick={() =>
-                    void sendHomePrompt("Show me the Pfizer support teams available to join and help me submit a join request.")
+                    focusComposerWith(
+                      "Show me the Pfizer support teams available to join and help me submit a join request.",
+                      "Agent",
+                    )
                   }
                 >
                   <Icon name="team" size={13} /> Join a team
@@ -1294,14 +1233,22 @@ export function HomeView({
                     type="button"
                     className="starter-chip is-icon"
                     onClick={() =>
-                      void sendHomePrompt(
+                      focusComposerWith(
                         "What safe Python data analysis and report generation can I run inside my isolated session sandbox?",
+                        "Ask",
                       )
                     }
                   >
                     <Icon name="code" size={13} /> Python sandbox
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  className="starter-chip-more"
+                  onClick={() => setPromptGalleryOpen(true)}
+                >
+                  Show more <Icon name="arrow" size={12} />
+                </button>
               </div>
             ) : (
               <div className="starter-chips home-quick-chips" role="group" aria-label="Quick actions">
@@ -1315,26 +1262,36 @@ export function HomeView({
                 <button
                   type="button"
                   className="starter-chip is-icon is-teal"
-                  onClick={launchSampleSlaDashboard}
+                  onClick={() =>
+                    focusComposerWith(
+                      "Build an animated interactive HTML operations dashboard (`dashboard.html`) showcasing quarterly service availability, MTTR trends, P1/P2 incident counts by region, and SLA compliance with interactive filters and visual verification.",
+                      "Agent",
+                    )
+                  }
                 >
-                  <Icon name="layout" size={13} /> Try sample dashboard
+                  <Icon name="layout" size={13} /> Sample dashboard
                 </button>
                 <button
                   type="button"
                   className="starter-chip is-icon"
-                  onClick={() => {
-                    onMode("Agent");
-                    void sendHomePrompt(
-                      "Create an interactive 16:9 animated HTML presentation (`presentation.html`) summarizing a quarterly application reliability & SLA review with KPI metrics, root-cause highlights, and action plan.",
-                    );
-                  }}
+                  onClick={() =>
+                    focusComposerWith(
+                      "/presentation Create an interactive 16:9 animated HTML presentation (`presentation.html`) summarizing a quarterly application reliability & SLA review with KPI metrics, root-cause highlights, and action plan.",
+                      "Agent",
+                    )
+                  }
                 >
                   <Icon name="layers" size={13} /> Build slide deck
                 </button>
                 <button
                   type="button"
                   className="starter-chip is-icon"
-                  onClick={() => focusComposerWith("Browse https://")}
+                  onClick={() =>
+                    focusComposerWith(
+                      "Open https:// in the built-in browser, capture a screenshot, and summarize key content and page health.",
+                      "Agent",
+                    )
+                  }
                 >
                   <Icon name="globe" size={13} /> Research a website
                 </button>
@@ -1342,8 +1299,9 @@ export function HomeView({
                   type="button"
                   className="starter-chip is-icon"
                   onClick={() =>
-                    void sendHomePrompt(
+                    focusComposerWith(
                       "Compare Top-N window functions in MSSQL (T-SQL), Oracle, and PostgreSQL with clean copyable SQL examples.",
+                      "Ask",
                     )
                   }
                 >
@@ -1352,209 +1310,71 @@ export function HomeView({
                 <button
                   type="button"
                   className="starter-chip is-icon"
-                  onClick={() => {
-                    if (primaryAlertApp && primaryAlertApp.open_incidents > 0) {
-                      onOpenWorkspace(primaryAlertApp.app);
-                    } else {
-                      void sendHomePrompt(
-                        "What is Pfizer's standard P1 incident triage workflow and SLA escalation cadence?",
-                      );
-                    }
-                  }}
+                  onClick={() =>
+                    focusComposerWith(
+                      "What is Pfizer's standard P1 incident triage workflow and SLA escalation cadence?",
+                      "Ask",
+                    )
+                  }
                 >
                   <Icon name="activity" size={13} /> Triage incident
                 </button>
+                <button
+                  type="button"
+                  className="starter-chip-more"
+                  onClick={() => setPromptGalleryOpen(true)}
+                >
+                  Show more <Icon name="arrow" size={12} />
+                </button>
               </div>
             )}
-
-            {/* Slim fallback pill only if a selectedApp isn't listed inside Your Apps pulse yet */}
-            {selectedApp && !pulseItems.some((p) => p.app_id === selectedApp.id) ? (
-              <div className="home-selected-fallback">
-                <span>
-                  <strong>{selectedApp.name}</strong> ({selectedApp.number}) ·{" "}
-                  {selectedApp.approval_status === "pending"
-                    ? "Pending Approval"
-                    : selectedApp.configured
-                      ? "Ready"
-                      : "Needs configuration"}
-                </span>
-                {selectedApp.approval_status === "pending" ? (
-                  <span className="pill pill-yellow" style={{ fontSize: 11 }}>
-                    Awaiting approval
-                  </span>
-                ) : selectedApp.configured ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onOpenWorkspace(selectedApp)}
-                  >
-                    Command Center <Icon name="arrow" size={13} />
-                  </button>
-                ) : selectedApp.can_configure !== false ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onConfigureApp(selectedApp)}
-                  >
-                    Configure <Icon name="arrow" size={13} />
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
           </section>
 
-          {/* Compact High-Retention Dock: Live App Pulse + Jump Back In */}
-          {(!isFirstComer && pulseItems.length > 0) || resumeConvs.length > 0 ? (
+          {/* Compact High-Retention Dock: Jump Back In */}
+          {resumeConvs.length > 0 ? (
             <div className="home-retention-dock">
-              {!isFirstComer && pulseItems.length > 0 ? (
-                <section className="home-dock-section" aria-label="Your applications pulse">
-                  <div className="home-dock-head">
-                    <span className="home-dock-label">
-                      Your apps <span className="home-dock-count">{pulseItems.length}</span>
-                    </span>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 12 }}>
-                      {pulseItems.length > 4 ? (
-                        <button
-                          type="button"
-                          className="home-dock-link"
-                          onClick={() => setShowAllApps((v) => !v)}
+              <section className="home-dock-section" aria-label="Jump back in">
+                <div className="home-dock-head">
+                  <span className="home-dock-label">Jump back in</span>
+                  <button type="button" className="home-dock-link" onClick={() => setHistoryOpen(true)}>
+                    All history ({homeConversations?.length ?? resumeConvs.length}) <Icon name="arrow" size={12} />
+                  </button>
+                </div>
+
+                <div className="home-resume-grid">
+                  {resumeConvs.map((conv) => (
+                    <button
+                      key={conv.id}
+                      type="button"
+                      className="home-resume-card"
+                      onClick={() => openSavedConversation(conv.id)}
+                    >
+                      <div className="home-resume-top">
+                        <span
+                          className={`home-resume-icon${conv.has_html ? " is-html" : conv.pinned ? " is-pin" : ""}`}
                         >
-                          {showAllApps ? "Show less" : `Show all (${pulseItems.length})`}
-                        </button>
-                      ) : null}
-                      {onOpenAppOnboarding ? (
-                        <button type="button" className="home-dock-link" onClick={onOpenAppOnboarding}>
-                          <Icon name="plus" size={12} /> Add app
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  <div
-                    className={`home-app-grid${visiblePulseApps.length === 1 ? " is-single" : visiblePulseApps.length === 3 ? " is-three" : ""}`}
-                  >
-                    {visiblePulseApps.map((item, idx) => {
-                      const isPending = item.approval_status === "pending";
-                      const tone =
-                        item.health === "CRITICAL" || item.critical_incidents > 0
-                          ? "critical"
-                          : item.health === "DEGRADED" || item.open_problems > 0
-                            ? "degraded"
-                            : isPending
-                              ? "pending"
-                              : item.configured
-                                ? "healthy"
-                                : "setup";
-                      const isSelected = selectedApp?.id === item.app_id;
-                      const avatarPalette = ["cobalt", "teal", "indigo", "slate"][idx % 4];
-                      const clickable = !isPending && (item.configured || item.can_configure);
-                      return (
-                        <button
-                          key={item.app_id}
-                          type="button"
-                          className={`home-app-card is-${tone}${isSelected ? " is-selected" : ""}`}
-                          disabled={!clickable}
-                          onClick={() => {
-                            if (item.configured) onOpenWorkspace(item.app);
-                            else if (item.can_configure) onConfigureApp(item.app);
-                          }}
-                        >
-                          <div className="home-app-card-top">
-                            <span className={`home-app-avatar is-${avatarPalette}`}>
-                              {item.initials}
-                              <span className={`home-app-dot is-${tone}`} aria-hidden="true" />
-                            </span>
-
-                            <div className="home-app-meta">
-                              <strong className="home-app-name">{item.name}</strong>
-                              <span className="home-app-sub">
-                                <span className="mono">{item.number}</span>
-                                {multiTeamPulse ? ` · ${item.team_name}` : ""}
-                              </span>
-                            </div>
-
-                            <div className="home-app-signals">
-                              {isPending ? (
-                                <span className="home-sig is-warn">Pending</span>
-                              ) : !item.configured ? (
-                                <span className="home-sig is-muted">Setup</span>
-                              ) : item.open_incidents === 0 && item.open_problems === 0 ? (
-                                <span className="home-sig is-ok">Healthy</span>
-                              ) : (
-                                <>
-                                  {item.open_incidents > 0 ? (
-                                    <span className={`home-sig ${item.critical_incidents > 0 ? "is-crit" : "is-neutral"}`}>
-                                      {item.open_incidents} open
-                                    </span>
-                                  ) : null}
-                                  {item.open_problems > 0 ? (
-                                    <span className="home-sig is-warn">
-                                      {item.open_problems} alert{item.open_problems === 1 ? "" : "s"}
-                                    </span>
-                                  ) : null}
-                                </>
-                              )}
-                              {clickable ? <Icon name="arrow" size={13} className="home-app-arrow" /> : null}
-                            </div>
-                          </div>
-
-                          {item.configured && !isPending && item.top_incident ? (
-                            <div className="home-app-teaser">
-                              <span className="mono home-app-teaser-id">{item.top_incident.number}</span>
-                              <span className="home-app-teaser-text">{item.top_incident.short_description}</span>
-                            </div>
+                          <Icon name={conv.has_html ? "layout" : conv.pinned ? "pin" : "chat"} size={12} />
+                        </span>
+                        <strong className="home-resume-title">{conv.title || "Untitled conversation"}</strong>
+                      </div>
+                      <p className="home-resume-preview">
+                        {conv.preview || "Open to continue where you left off."}
+                      </p>
+                      <div className="home-resume-foot">
+                        <span>{formatRelativeTime(conv.updated_at)}</span>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          {conv.has_html ? <span className="home-resume-tag is-html">Interactive</span> : null}
+                          {conv.pending_actions > 0 ? (
+                            <span className="home-resume-tag is-warn">Approval</span>
+                          ) : conv.pinned ? (
+                            <span className="home-resume-tag is-pin">Pinned</span>
                           ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-              ) : null}
-
-              {resumeConvs.length > 0 ? (
-                <section className="home-dock-section" aria-label="Jump back in">
-                  <div className="home-dock-head">
-                    <span className="home-dock-label">Jump back in</span>
-                    <button type="button" className="home-dock-link" onClick={() => setHistoryOpen(true)}>
-                      All history ({homeConversations?.length ?? resumeConvs.length}) <Icon name="arrow" size={12} />
+                        </div>
+                      </div>
                     </button>
-                  </div>
-
-                  <div className="home-resume-grid">
-                    {resumeConvs.map((conv) => (
-                      <button
-                        key={conv.id}
-                        type="button"
-                        className="home-resume-card"
-                        onClick={() => openSavedConversation(conv.id)}
-                      >
-                        <div className="home-resume-top">
-                          <span
-                            className={`home-resume-icon${conv.has_html ? " is-html" : conv.pinned ? " is-pin" : ""}`}
-                          >
-                            <Icon name={conv.has_html ? "layout" : conv.pinned ? "pin" : "chat"} size={12} />
-                          </span>
-                          <strong className="home-resume-title">{conv.title || "Untitled conversation"}</strong>
-                        </div>
-                        <p className="home-resume-preview">
-                          {conv.preview || "Open to continue where you left off."}
-                        </p>
-                        <div className="home-resume-foot">
-                          <span>{formatRelativeTime(conv.updated_at)}</span>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                            {conv.has_html ? <span className="home-resume-tag is-html">Interactive</span> : null}
-                            {conv.pending_actions > 0 ? (
-                              <span className="home-resume-tag is-warn">Approval</span>
-                            ) : conv.pinned ? (
-                              <span className="home-resume-tag is-pin">Pinned</span>
-                            ) : null}
-                          </div>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              ) : null}
+                  ))}
+                </div>
+              </section>
             </div>
           ) : null}
         </div>
@@ -1586,7 +1406,7 @@ export function HomeView({
             <div className="home-chat-topbar">
               <div className="home-chat-topbar-inner">
                 <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={startNewChat}>
+                  <button type="button" className="btn-back" onClick={startNewChat}>
                     <Icon name="back" size={14} /> New chat
                   </button>
                   <span className="pill pill-pfizer" style={{ fontSize: 11, padding: "2px 9px" }}>
@@ -1718,6 +1538,12 @@ export function HomeView({
           onClose={() => setHistoryOpen(false)}
         />
       ) : null}
+
+      <PromptLibraryModal
+        open={promptGalleryOpen}
+        onClose={() => setPromptGalleryOpen(false)}
+        onUsePrompt={(text, m) => focusComposerWith(text, m)}
+      />
     </main>
   );
 }

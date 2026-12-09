@@ -1868,7 +1868,7 @@ function AppConfigStudioInner({
         {/* Minimal 42px Breadcrumb Bar — Save & Vault live inside the Canvas! */}
         <div className="config-mini-bar">
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-            <button type="button" className="btn btn-ghost btn-sm" style={{ height: 28, padding: "0 8px" }} onClick={onBack}>
+            <button type="button" className="btn-back" style={{ height: 30, padding: "0 10px" }} onClick={onBack}>
               <Icon name="back" size={14} /> Back
             </button>
             <strong style={{ fontSize: 14, color: "var(--cobalt-deep)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>

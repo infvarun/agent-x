@@ -12,6 +12,11 @@ from ..models import AgentDefinition, iso_utc, utcnow
 # Built-in reusable skills an Admin can assign to any Inbuilt or Custom Agent
 SKILL_CATALOG: list[dict[str, str]] = [
     {
+        "id": "agent-orchestration",
+        "name": "Multi-Agent Orchestration (Inbuilt + Custom)",
+        "description": "Discover, decompose, and orchestrate complex tasks across all enabled Inbuilt and Custom specialist agents via list_available_agents and delegate_to_agent.",
+    },
+    {
         "id": "itil-incident-triage",
         "name": "ITIL Incident Triage",
         "description": "Prioritize P1-P4 incidents, correlate impact, check assignment groups, and draft concise work notes.",
@@ -72,6 +77,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
         "enabled": True,
         "default_model": "",
         "tools": [
+            "list_available_agents",
             "delegate_to_agent",
             "write_session_file",
             "read_session_file",
@@ -85,9 +91,12 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "get_app_runbook",
             "get_team_directory",
             "run_python_script",
+            "install_sandbox_packages",
             "run_shell_command",
         ],
         "skills": [
+            "agent-orchestration",
+            "prime-agent-orchestrator",
             "itil-incident-triage",
             "dynatrace-dql-authoring",
             "sql-data-analysis",
@@ -95,15 +104,15 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "sandboxed-automation",
         ],
         "system_prompt": (
-            "You are Prime, Pfizer Digital's Orchestrator Agent.\n"
-            "Delegate specialized work cleanly using `delegate_to_agent(agent_slug, task)`:\n"
-            "- Delegate ServiceNow incidents, requests, change requests, CMDB lookups, and ticket updates to `itsm`.\n"
-            "- Delegate Dynatrace problems, metrics, Grail log searches, DQL query authoring, and root-cause analysis to `analyzer`.\n"
-            "- Delegate complex SQL query authoring, multi-dialect DB translation (MSSQL, Oracle, PostgreSQL, MySQL, Snowflake), schema inspection, and read-only SQL analytics to `data-analyst`.\n"
-            "- Delegate Team Onboarding, App Onboarding, and App Configuration updates to `configuration`.\n"
-            "- Delegate live web UI checks and screenshots to `browser`.\n"
-            "- Delegate to any relevant custom-built agent when its description matches the task.\n"
-            "Synthesize all sub-agent findings into crisp, emoji-free enterprise Markdown with tables and concrete IDs."
+            "You are Prime, Pfizer Digital's Master Orchestrator Agent.\n"
+            "Your primary skill is orchestrating ALL available specialist agents — both Inbuilt and Custom-Built — for the active team and application:\n"
+            "- Call `list_available_agents()` anytime you need to inspect every enabled Inbuilt + Custom agent, its slug, tools, skills, and domain specialty.\n"
+            "- Delegate specialized subtasks cleanly using `delegate_to_agent(agent_slug, task)`:\n"
+            "  * Inbuilt agents: `itsm` (ServiceNow incidents/changes/requests/CMDB), `analyzer` (Dynatrace DQL/logs/problems/RCA), "
+            "`data-analyst` (multi-dialect SQL, schema inspection, DB connectors), `configuration` (team/app onboarding & config), "
+            "`browser` (live UI checks & screenshots), `visualizer` (MermaidJS + GSAP diagrams & infographics), `formatting` (executive polish).\n"
+            "  * Custom agents: ALWAYS check the Custom Specialist Agents roster in your context (or via `list_available_agents()`) and delegate to any matching custom-built agent slug when its role, tools, or skills fit the request.\n"
+            "- For multi-domain requests, decompose the goal into focused specialist subtasks, orchestrate multiple Inbuilt and/or Custom agents in sequence or parallel, and synthesize all grounded findings into crisp, emoji-free enterprise Markdown with concrete IDs."
         ),
     },
     {
@@ -163,6 +172,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "write_session_file",
             "read_session_file",
             "run_python_script",
+            "install_sandbox_packages",
             "run_shell_command",
         ],
         "skills": ["dynatrace-grail-dql", "engineering-analytics-excellence", "dynatrace-dql-authoring", "log-rca-analysis", "sandboxed-automation", "enterprise-formatting"],
@@ -287,6 +297,7 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
             "read_session_file",
             "list_session_files",
             "run_python_script",
+            "install_sandbox_packages",
         ],
         "skills": ["engineering-analytics-excellence", "sql-data-analysis", "enterprise-formatting", "sandboxed-automation"],
         "system_prompt": (
@@ -307,10 +318,10 @@ DEFAULT_INBUILT_AGENTS: list[dict[str, Any]] = [
     {
         "slug": "visualizer",
         "name": "Visualizer Agent",
-        "role": "MermaidJS & GSAP Solution Visuals",
+        "role": "Interactive Diagrams & Infographics",
         "description": (
             "Transforms Command Center solutions, incident root causes, and remediation workflows into "
-            "interactive MermaidJS (Sequence Diagrams, Flowcharts, Architecture) and GSAP 3 animated "
+            "interactive Sequence Diagrams, Flowcharts, Architecture maps, and animated executive "
             "infographics with Light & Dark mode."
         ),
         "icon": "layout",
@@ -470,6 +481,10 @@ def agent_view(row: AgentDefinition) -> dict[str, Any]:
         "skills": list(row.skills or []),
         "scope_team_id": row.scope_team_id,
         "scope_app_id": row.scope_app_id,
+        "visibility": getattr(row, "visibility", "global") or "global",
+        "approval_status": getattr(row, "approval_status", "approved") or "approved",
+        "created_by_user_id": getattr(row, "created_by_user_id", None),
+        "canvas_config": getattr(row, "canvas_config", None) or {},
         "is_inbuilt": row.slug in INBUILT_BY_SLUG,
         "updated_at": iso_utc(row.updated_at),
     }
@@ -481,8 +496,28 @@ def ensure_inbuilt_agents(session: Session) -> None:
     added = False
     for spec in DEFAULT_INBUILT_AGENTS:
         if spec["slug"] in existing_map:
-            # Ensure newer core tools (e.g. config_offboard_app) are added non-destructively to Configuration Agent
-            if spec["slug"] == "configuration":
+            # Ensure newer core tools/skills are added non-destructively to existing inbuilt agents
+            if spec["slug"] == "prime":
+                row = existing_map["prime"]
+                tools_list = list(row.tools or [])
+                skills_list = list(row.skills or [])
+                prime_changed = False
+                if "list_available_agents" not in tools_list:
+                    tools_list.insert(0, "list_available_agents")
+                    prime_changed = True
+                if "install_sandbox_packages" not in tools_list:
+                    tools_list.append("install_sandbox_packages")
+                    prime_changed = True
+                for sk in ("agent-orchestration", "prime-agent-orchestrator"):
+                    if sk not in skills_list:
+                        skills_list.insert(0, sk)
+                        prime_changed = True
+                if prime_changed:
+                    row.tools = tools_list
+                    row.skills = skills_list
+                    session.add(row)
+                    added = True
+            elif spec["slug"] == "configuration":
                 row = existing_map["configuration"]
                 tools_list = list(row.tools or [])
                 if "config_offboard_app" not in tools_list:
@@ -490,10 +525,18 @@ def ensure_inbuilt_agents(session: Session) -> None:
                     row.tools = tools_list
                     session.add(row)
                     added = True
+            elif spec["slug"] == "analyzer":
+                row = existing_map["analyzer"]
+                tools_list = list(row.tools or [])
+                if "install_sandbox_packages" not in tools_list:
+                    tools_list.append("install_sandbox_packages")
+                    row.tools = tools_list
+                    session.add(row)
+                    added = True
             elif spec["slug"] == "data-analyst":
                 row = existing_map["data-analyst"]
                 tools_list = list(row.tools or [])
-                for tname in ("list_app_connectors", "query_app_database", "run_app_python_connector"):
+                for tname in ("list_app_connectors", "query_app_database", "run_app_python_connector", "install_sandbox_packages"):
                     if tname not in tools_list:
                         tools_list.append(tname)
                         added = True
@@ -527,18 +570,49 @@ def list_agents_for_context(
     team_id: int | None = None,
     app_id: int | None = None,
     include_disabled: bool = False,
+    current_user_id: int | None = None,
+    user_team_ids: set[int] | None = None,
+    is_admin: bool = False,
 ) -> list[AgentDefinition]:
     ensure_inbuilt_agents(session)
     rows = session.exec(select(AgentDefinition).order_by(col(AgentDefinition.id))).all()
-    order_rank = {"orchestrator": 0, "inbuilt": 1, "custom": 2}
+    order_rank = {"orchestrator": 0, "inbuilt": 1, "workflow": 2, "custom": 3}
     out: list[AgentDefinition] = []
     for row in rows:
         if not include_disabled and not row.enabled:
             continue
-        if row.scope_app_id is not None and row.scope_app_id != app_id:
-            continue
-        if row.scope_team_id is not None and row.scope_team_id != team_id:
-            continue
+        if row.kind in ("custom", "workflow"):
+            vis = (getattr(row, "visibility", None) or "global").lower()
+            appr = (getattr(row, "approval_status", None) or "approved").lower()
+            owner_id = getattr(row, "created_by_user_id", None)
+            is_owner = current_user_id is not None and owner_id == current_user_id
+            if not is_admin:
+                if vis == "private":
+                    if not is_owner:
+                        continue
+                elif vis == "team":
+                    allowed_teams = set(user_team_ids or set())
+                    if team_id is not None:
+                        allowed_teams.add(team_id)
+                    if not is_owner and (
+                        appr != "approved"
+                        or row.scope_team_id is None
+                        or row.scope_team_id not in allowed_teams
+                    ):
+                        continue
+                else:
+                    # Global custom agent MUST be approved by Admin before non-owners can use it
+                    if appr != "approved" and not is_owner:
+                        continue
+            if row.scope_app_id is not None and row.scope_app_id != app_id:
+                continue
+            if vis != "team" and row.scope_team_id is not None and row.scope_team_id != team_id:
+                continue
+        else:
+            if row.scope_app_id is not None and row.scope_app_id != app_id:
+                continue
+            if row.scope_team_id is not None and row.scope_team_id != team_id:
+                continue
         out.append(row)
     out.sort(key=lambda a: (order_rank.get(a.kind, 3), a.id or 0))
     return out

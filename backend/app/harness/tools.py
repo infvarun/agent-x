@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import shutil
 import sys
 import uuid
@@ -36,7 +37,12 @@ from .file_store import (
     sync_workspace_files,
 )
 from .python_connectors import run_python_connector
-from .python_sandbox import run_isolated_python
+from .python_sandbox import (
+    check_shell_sandbox_containment,
+    install_session_venv_packages,
+    run_isolated_python,
+    session_venv_dir,
+)
 from .safety import check_destructive_command
 from .session_memory import append_session_context, init_task_plan, read_session_memory, update_todo_step
 from .skill_store import list_enabled_skill_packages, read_skill_package_file
@@ -507,7 +513,18 @@ TOOL_SPECS: list[ToolSpec] = [
         source="Memory",
         parameters={"type": "object", "properties": {}},
     ),
-    # --- Orchestrator Delegation (Prime) ---
+    # --- Orchestrator Discovery & Delegation (Prime) ---
+    ToolSpec(
+        name="list_available_agents",
+        description=(
+            "List all currently enabled Inbuilt and Custom specialist agents available for orchestration "
+            "in the active team and application context, including each agent's slug, kind (inbuilt/custom), "
+            "role, description, tools, and skills."
+        ),
+        kind="read",
+        source="Orchestrator",
+        parameters={"type": "object", "properties": {}},
+    ),
     ToolSpec(
         name="delegate_to_agent",
         description=(
@@ -1113,16 +1130,43 @@ TOOL_SPECS: list[ToolSpec] = [
     # --- Computer Use: Sandboxed Python & Shell/PowerShell Execution (Human Approval Required) ---
     ToolSpec(
         name="run_python_script",
-        description="Execute a Python script inside this session's isolated sandbox folder to crunch data, generate charts/CSVs/reports, or run diagnostics. Any files created automatically appear in the Files tab. Destructive operations are blocked; requires human approval (Allow Once or Allow for Session).",
+        description=(
+            "Execute a Python script strictly inside this session's isolated sandbox folder (jailed: no access outside this session folder). "
+            "Pass either inline `code` OR `filename` (to run a `.py` file already saved in this session sandbox — NEVER use `runpy` or `exec`). "
+            "Uses this session's isolated `.venv` automatically when packages have been installed via `install_sandbox_packages`. "
+            "Any created files appear automatically in the Files tab. Requires human approval."
+        ),
         kind="write",
         source="Computer",
         parameters={
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "Python 3 source code to run inside the session workspace directory."},
+                "code": {"type": "string", "description": "Python 3 source code to run inside the session sandbox directory (optional if `filename` is provided)."},
+                "filename": {"type": "string", "description": "Optional filename of a `.py` script already saved in this session sandbox folder to execute directly."},
                 "description": {"type": "string", "description": "Short explanation of what the script computes or generates."},
             },
-            "required": ["code"],
+        },
+    ),
+    ToolSpec(
+        name="install_sandbox_packages",
+        description=(
+            "Ask the user for approval to install Python libraries (e.g. ['numpy', 'pandas', 'scipy', 'tabulate']) "
+            "strictly inside this session's isolated `.venv` folder (never modifies host packages or accesses outside folders). "
+            "Call this whenever a Python script needs a third-party library not yet installed in the session sandbox, then re-run `run_python_script`."
+        ),
+        kind="write",
+        source="Computer",
+        parameters={
+            "type": "object",
+            "properties": {
+                "packages": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of PyPI package names (with optional version pins, e.g. ['numpy', 'scipy']).",
+                },
+                "reason": {"type": "string", "description": "Brief explanation of why these packages are needed for the task."},
+            },
+            "required": ["packages"],
         },
     ),
     ToolSpec(
@@ -1211,6 +1255,7 @@ FIRST_COMER_ALLOWED_TOOLS: set[str] = {
     *FILE_TOOLS,
     *BROWSER_TOOLS,  # Locked to local_only session HTML artifacts via browser_open(local_only=True)
     "run_python_script",  # AST-validated, stripped-env, conv_dir-jailed Python sandbox
+    "install_sandbox_packages",  # Approval-gated per-session .venv package installer
 }
 
 
@@ -1232,9 +1277,9 @@ def schemas_for_mode(
                 continue
             if not allow_dashboard_studio and (spec.name in BROWSER_TOOLS or spec.name in DASHBOARD_TOOLS):
                 continue
-            if not allow_code_sandbox and spec.name == "run_python_script":
+            if not allow_code_sandbox and spec.name in ("run_python_script", "install_sandbox_packages"):
                 continue
-        if spec.name == "delegate_to_agent" and (not include_delegation or is_first_comer):
+        if spec.name in ("delegate_to_agent", "list_available_agents") and (not include_delegation or is_first_comer):
             continue
         if allowed_tools is not None and not is_first_comer and spec.name not in allowed_tools:
             continue
@@ -1248,12 +1293,14 @@ def schemas_for_mode(
             not has_app
             and not is_first_comer
             and spec.name not in (
+                "list_available_agents",
                 "delegate_to_agent",
                 "search_cmdb",
                 "get_team_directory",
                 "get_incident",
                 "get_change",
                 "run_python_script",
+                "install_sandbox_packages",
                 "run_shell_command",
                 "list_skill_packages",
                 "read_skill_file",
@@ -1304,7 +1351,15 @@ def describe_action(tool_name: str, args: dict[str, Any], ctx: ToolContext) -> s
         ctype = args.get("type", "Normal")
         return f"Create {ctype} Change Request for {app_label}: {args.get('short_description', '')}"
     if tool_name == "run_python_script":
-        return f"Run sandboxed Python script: {args.get('description') or 'generate files / analysis'}"
+        fname = str(args.get("filename") or "").strip()
+        desc = str(args.get("description") or "").strip()
+        if fname:
+            return f"Run sandboxed Python file `{fname}`{f': {desc}' if desc else ''}"
+        return f"Run sandboxed Python script: {desc or 'generate files / analysis'}"
+    if tool_name == "install_sandbox_packages":
+        pkgs = ", ".join(str(p).strip() for p in (args.get("packages") or []) if str(p).strip()) or "packages"
+        reason = str(args.get("reason") or "").strip()
+        return f"Install Python packages into isolated session .venv ({pkgs}){f' — {reason}' if reason else ''}"
     if tool_name == "run_shell_command":
         shell = args.get("shell") or "bash"
         return f"Run sandboxed {shell} command: {args.get('description') or str(args.get('command', ''))[:70]}"
@@ -1342,7 +1397,7 @@ async def execute_tool(
             }, None
         if (tool_name in BROWSER_TOOLS or tool_name in DASHBOARD_TOOLS) and not is_feature_enabled(session, "first_comer_dashboard_studio"):
             return {"error": "First-Comer Interactive HTML Dashboard Studio is currently disabled by an Admin."}, None
-        if tool_name == "run_python_script" and not is_feature_enabled(session, "first_comer_code_sandbox"):
+        if tool_name in ("run_python_script", "install_sandbox_packages") and not is_feature_enabled(session, "first_comer_code_sandbox"):
             return {"error": "First-Comer Isolated Python Data Sandbox is currently disabled by an Admin."}, None
 
     itsm = get_itsm()
@@ -1780,6 +1835,57 @@ async def execute_tool(
                     "and confirm verified_ok=True (0 console errors and 0 layout/connector/overlap/contrast defects)."
                 ),
             }, artifact
+
+        if tool_name == "list_available_agents":
+            from ..auth import is_admin_user as _is_admin_u
+            from ..models import TeamMember as _TM
+            from .agents import list_agents_for_context
+
+            u_team_ids = {
+                m.team_id
+                for m in session.exec(
+                    select(_TM).where(_TM.user_id == ctx.user.id, _TM.approval_status == "approved")
+                ).all()
+            }
+            rows = list_agents_for_context(
+                session,
+                team_id=ctx.team.id if ctx.team else None,
+                app_id=ctx.app.id if ctx.app else None,
+                include_disabled=False,
+                current_user_id=ctx.user.id,
+                user_team_ids=u_team_ids,
+                is_admin=_is_admin_u(ctx.user),
+            )
+            allowed_app_slugs: set[str] | None = None
+            if ctx.app and isinstance((ctx.app.config or {}).get("enabled_agents"), list):
+                raw_enabled = [str(x).strip() for x in (ctx.app.config or {}).get("enabled_agents") if str(x).strip()]
+                if raw_enabled:
+                    allowed_app_slugs = set(raw_enabled) | {"prime", "visualizer"}
+            agents_out = []
+            for r in rows:
+                if r.slug == "prime":
+                    continue
+                if allowed_app_slugs is not None and r.slug not in allowed_app_slugs and not (
+                    r.kind == "custom" and (r.scope_app_id == (ctx.app.id if ctx.app else None) or r.scope_team_id == (ctx.team.id if ctx.team else None))
+                ):
+                    continue
+                agents_out.append({
+                    "slug": r.slug,
+                    "name": r.name,
+                    "kind": r.kind,
+                    "role": r.role,
+                    "description": r.description,
+                    "tools": list(r.tools or []),
+                    "skills": list(r.skills or []),
+                    "scope": "app" if r.scope_app_id else ("team" if r.scope_team_id else "global"),
+                })
+            return {
+                "orchestrator": "prime",
+                "total": len(agents_out),
+                "inbuilt_count": sum(1 for a in agents_out if a["kind"] == "inbuilt"),
+                "custom_count": sum(1 for a in agents_out if a["kind"] == "custom"),
+                "agents": agents_out,
+            }, None
 
         if tool_name == "generate_solution_visual":
             if ctx.conversation_id is None:
@@ -2514,15 +2620,42 @@ async def execute_tool(
             res = {"status": "app_configured", "application": live_app.name, "changes": changes}
             return res, {"kind": "record", "title": f"Configured · {live_app.name}", "data": res}
 
-        # --- Computer Use: Hardened Isolated Python Data Sandbox (AST-validated, stripped-env, conv_dir-jailed) ---
+        # --- Computer Use: Approval-Gated Per-Session .venv Package Installer ---
+        if tool_name == "install_sandbox_packages":
+            if ctx.conversation_id is None:
+                return {"error": "No active conversation workspace."}, None
+            raw_pkgs = args.get("packages") or []
+            if isinstance(raw_pkgs, str):
+                raw_pkgs = [p.strip() for p in raw_pkgs.split(",") if p.strip()]
+            pkgs = [str(p).strip() for p in raw_pkgs if str(p).strip()]
+            workdir = conv_dir(ctx.conversation_id)
+            inst_res = await install_session_venv_packages(pkgs, workdir, timeout_sec=90.0)
+            if not inst_res.get("ok"):
+                return {"error": inst_res.get("error") or "Failed to install sandbox packages.", **inst_res}, None
+            artifact = {
+                "kind": "record",
+                "title": f"Session .venv · installed {', '.join(pkgs[:4])}",
+                "data": {"packages": pkgs, "venv": ".venv", "status": "installed"},
+            }
+            return inst_res, artifact
+
+        # --- Computer Use: Hardened Isolated Python Data Sandbox (AST-validated, per-session .venv, conv_dir-jailed) ---
         if tool_name == "run_python_script":
             if ctx.conversation_id is None:
                 return {"error": "No active conversation workspace."}, None
+            workdir = conv_dir(ctx.conversation_id)
             code_str = str(args.get("code") or "")
+            filename_arg = str(args.get("filename") or "").strip()
+            if not code_str.strip() and filename_arg:
+                try:
+                    code_str = read_text_file(ctx.conversation_id, filename_arg, max_chars=80_000)
+                except Exception as exc:
+                    return {"error": f"Could not read session script '{filename_arg}': {exc}"}, None
+            if not code_str.strip():
+                return {"error": "Provide either inline `code` or a saved session `filename` to run."}, None
             blocked_reason = check_destructive_command(code_str)
             if blocked_reason:
                 return {"error": f"Blocked by safety policy: {blocked_reason}"}, None
-            workdir = conv_dir(ctx.conversation_id)
             before_mtimes = {p.name: p.stat().st_mtime for p in workdir.iterdir() if p.is_file()}
             run_res = await run_isolated_python(code_str, workdir, timeout_sec=18.0)
             if run_res.get("blocked"):
@@ -2532,12 +2665,15 @@ async def execute_tool(
             stdout_txt = str(run_res.get("stdout") or "")[:4000]
             stderr_txt = str(run_res.get("stderr") or "")[:2000]
             exit_code = int(run_res.get("returncode", -1))
-            payload = {
+            payload: dict[str, Any] = {
                 "exit_code": exit_code,
                 "stdout": stdout_txt,
                 "stderr": stderr_txt,
                 "generated_files": created_files,
             }
+            if run_res.get("missing_module"):
+                payload["missing_module"] = run_res["missing_module"]
+                payload["hint"] = run_res.get("hint", "")
             html_file = next(
                 (f for f in created_files if str(f.get("filename") or "").lower().endswith((".html", ".htm"))),
                 None,
@@ -2566,6 +2702,9 @@ async def execute_tool(
             blocked_reason = check_destructive_command(cmd_str)
             if blocked_reason:
                 return {"error": f"Blocked by safety policy: {blocked_reason}"}, None
+            containment_err = check_shell_sandbox_containment(cmd_str)
+            if containment_err:
+                return {"error": f"Blocked by sandbox containment policy: {containment_err}"}, None
             shell_choice = str(args.get("shell") or "bash").strip().lower()
             if shell_choice == "pwsh":
                 exe = shutil.which("pwsh") or shutil.which("powershell")
@@ -2579,10 +2718,22 @@ async def execute_tool(
                 exec_args = [exe, "-c", cmd_str]
 
             workdir = conv_dir(ctx.conversation_id)
+            venv_bin = session_venv_dir(workdir) / "bin"
+            base_path = os.environ.get("PATH", "/usr/bin:/bin")
+            shell_env = {
+                "PATH": f"{venv_bin}:{base_path}" if venv_bin.is_dir() else base_path,
+                "HOME": str(workdir),
+                "TMPDIR": str(workdir),
+                "LANG": "en_US.UTF-8",
+                "LC_ALL": "en_US.UTF-8",
+            }
+            if venv_bin.is_dir():
+                shell_env["VIRTUAL_ENV"] = str(session_venv_dir(workdir))
             before_mtimes = {p.name: p.stat().st_mtime for p in workdir.iterdir() if p.is_file()}
             proc = await asyncio.create_subprocess_exec(
                 *exec_args,
                 cwd=str(workdir),
+                env=shell_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

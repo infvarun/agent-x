@@ -24,6 +24,7 @@ backend/*.db
 backend/providers.local.json
 backend/.pytest_cache/
 backend/workspace_files/
+backend/shared_library/
 backend/copilot_runtime/
 backend/skills_store/
 

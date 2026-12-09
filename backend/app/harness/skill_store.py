@@ -1362,6 +1362,51 @@ def seed_default_skill_packages(session: Session) -> None:
                 ),
             },
         },
+        {
+            "slug": "prime-agent-orchestrator",
+            "display_name": "Prime Multi-Agent Orchestrator (Inbuilt + Custom)",
+            "description": (
+                "Master orchestration playbook for Prime to discover, select, delegate, and synthesize tasks "
+                "across all enabled Inbuilt and Custom-Built specialist agents."
+            ),
+            "version": "1.0.0",
+            "upgrade_if_version_differs": True,
+            "scope": "global",
+            "target_agents": ["prime"],
+            "compatibility": "Optimus Prime Orchestrator (All Inbuilt & Custom Agents)",
+            "license": "Pfizer Internal",
+            "source_summary": "Optimus Platform Multi-Agent Orchestration Playbook",
+            "workflow_steps": [
+                "Inspect the active Inbuilt and Custom specialist roster in context or call `list_available_agents()` to discover every enabled agent, its slug, tools, and skills.",
+                "Decompose multi-domain requests into clean, bounded subtasks and assign each subtask to the best-fit Inbuilt or Custom specialist via `delegate_to_agent(agent_slug, task)`.",
+                "Always check Custom Specialist Agents first when a custom agent's role, skills, or app-specific connectors match the user's request.",
+                "Never bypass human-in-the-loop approvals: if any delegated specialist proposes a write/command action, pause cleanly for user approval before synthesizing final results.",
+                "Synthesize all specialist evidence into a single cohesive, emoji-free executive response citing concrete IDs and sources.",
+            ],
+            "files": {
+                "references/sop-reference.md": (
+                    "# Prime Multi-Agent Orchestration Standard\n\n"
+                    "## 1. Agent Discovery (Inbuilt + Custom)\n"
+                    "Prime orchestrates TWO tiers of specialist agents:\n"
+                    "- **Inbuilt Specialists:** `itsm` (ServiceNow INC/CHG/RITM/CMDB), `analyzer` (Dynatrace Grail DQL/Logs/Problems/RCA), "
+                    "`data-analyst` (Multi-dialect SQL, schema inspection, DB & Python connectors), `configuration` (Team/App onboarding & config), "
+                    "`browser` (Playwright UI inspection & verification), `visualizer` (MermaidJS + GSAP visuals & decks), `formatting` (Executive Markdown cleanup).\n"
+                    "- **Custom-Built Specialists:** Admin-created global, team-scoped, or app-scoped agents configured in Agents Studio with domain prompts, custom tools, and specialized skills.\n\n"
+                    "Call `list_available_agents()` whenever you need the exact live list of enabled Inbuilt + Custom slugs, tools, and skills.\n\n"
+                    "## 2. Routing & Delegation Rules\n"
+                    "1. **Match Custom Agents First for Specialized Domains:** If a custom agent's role or description matches the task (e.g., Compliance Auditor, Release Gatekeeper, SAP/ERP Ops), delegate to its exact `agent_slug`.\n"
+                    "2. **Multi-Agent Choreography:** For cross-cutting incidents (e.g., P1 triage + RCA + rollback plan), delegate in logical order: `itsm` (ticket & CAB changes) → `analyzer` (Dynatrace DQL & traces) → `data-analyst` (DB health/SQL) → relevant Custom Agent → synthesize.\n"
+                    "3. **Pass Concrete Context:** Include exact IDs (`INC...`, `CHG...`, `CI-...`, `P-...`, table/file names) in every `delegate_to_agent(agent_slug, task)` call.\n"
+                    "4. **Preserve Safety & Approvals:** Write actions proposed by any delegated Inbuilt or Custom agent pause immediately for user approval.\n"
+                ),
+                "references/runtime.md": (
+                    "# Orchestration Execution Protocol\n\n"
+                    "- Use `list_available_agents()` to confirm live Inbuilt + Custom availability.\n"
+                    "- Use `delegate_to_agent(agent_slug='<slug>', task='<bounded objective>')` to invoke specialists.\n"
+                    "- Synthesize outputs directly without mentioning internal SDK names or leaking raw JSON.\n"
+                ),
+            },
+        },
         build_gsap_motion_studio_default(),
         build_skill_creator_default(),
         *build_curated_skill_defaults(),

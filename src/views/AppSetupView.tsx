@@ -66,8 +66,8 @@ export function AppSetupView({
   return (
     <main className="setup-page">
       <div className="onboard-toolbar">
-        <button type="button" className="btn btn-ghost" onClick={onBack}>
-          <Icon name="back" size={16} /> Back
+        <button type="button" className="btn-back" onClick={onBack}>
+          <Icon name="back" size={14} /> Back
         </button>
       </div>
 

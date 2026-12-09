@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import useSWR from "swr";
-import { apiGet, apiRequest } from "../api";
+import { apiGet, apiRequest, formatRelativeTime } from "../api";
 import { ApprovalsPanel } from "../components/ApprovalsPanel";
+import { GuardrailsPanel } from "../components/GuardrailsPanel";
 import { Icon, type Glyph } from "../components/Icons";
 import { AgentsStudioPanel, ProviderStudioPanel } from "../components/ProviderSettingsModal";
 import { SkillStudioPanel } from "../components/SkillStudioPanel";
@@ -9,21 +10,24 @@ import type {
   AdminOverview,
   AdminUserRow,
   AgentDefinition,
+  AuditItem,
   FeatureFlagItem,
   ModelRoutingPayload,
   ProvidersPayload,
   User,
 } from "../types";
 
-export type AdminTab = "approvals" | "users" | "features" | "skills" | "agents" | "models";
+export type AdminTab = "approvals" | "users" | "features" | "guardrails" | "skills" | "agents" | "models" | "audit";
 
 const NAV_ITEMS: { id: AdminTab; label: string; icon: Glyph; desc: string }[] = [
-  { id: "approvals", label: "Approvals Queue", icon: "check", desc: "Team & App onboarding requests" },
+  { id: "approvals", label: "Approvals Queue", icon: "check", desc: "Team, App & Global Agent approvals" },
   { id: "users", label: "User Management", icon: "team", desc: "Admin & Site Manager roles" },
   { id: "features", label: "Feature Controls", icon: "sliders", desc: "Platform capability switches" },
-  { id: "skills", label: "Skills Studio", icon: "book", desc: "Global, Team & App skills" },
-  { id: "agents", label: "Agents", icon: "star", desc: "Inbuilt & custom agents" },
-  { id: "models", label: "Models", icon: "key", desc: "Enable / disable providers & models" },
+  { id: "guardrails", label: "Guardrails", icon: "shield", desc: "Workplace scope & safety policies" },
+  { id: "skills", label: "Skills Studio", icon: "book", desc: "Global platform skill packages" },
+  { id: "agents", label: "Agents", icon: "star", desc: "Inbuilt & global agents" },
+  { id: "models", label: "Models", icon: "key", desc: "Providers & capability routing" },
+  { id: "audit", label: "Platform Audit Log", icon: "activity", desc: "All platform-wide user events" },
 ];
 
 export function AdminDashboardView({
@@ -64,6 +68,10 @@ export function AdminDashboardView({
   );
   const { data: routing, mutate: refreshRouting } = useSWR<ModelRoutingPayload>(
     tab === "models" ? "/api/admin/model-routing" : null,
+    apiGet,
+  );
+  const { data: adminAudit } = useSWR<AuditItem[]>(
+    tab === "audit" ? "/api/audit?scope=all&limit=120" : null,
     apiGet,
   );
 
@@ -177,7 +185,7 @@ export function AdminDashboardView({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onBack}>
+          <button type="button" className="btn-back" onClick={onBack}>
             <Icon name="back" size={14} /> Back
           </button>
           <div>
@@ -579,6 +587,10 @@ export function AdminDashboardView({
             </div>
           ) : null}
 
+          {tab === "guardrails" ? (
+            <GuardrailsPanel models={providers?.available_models ?? []} />
+          ) : null}
+
           {tab === "skills" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div>
@@ -739,6 +751,54 @@ export function AdminDashboardView({
                   void refreshRouting();
                 }}
               />
+            </div>
+          ) : null}
+
+          {tab === "audit" ? (
+            <div className="admin-card">
+              <div style={{ marginBottom: 14 }}>
+                <h2 style={{ fontSize: 17, margin: 0, color: "var(--ink-deep)" }}>Platform-Wide Audit Log</h2>
+                <p style={{ margin: "3px 0 0", fontSize: 12.5, color: "var(--slate)" }}>
+                  Admin-exclusive trail across all Pfizer users, approvals, agent updates, model routing, and tool actions.
+                </p>
+              </div>
+              <div className="data-table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th style={{ whiteSpace: "nowrap" }}>When</th>
+                      <th style={{ whiteSpace: "nowrap" }}>User</th>
+                      <th style={{ whiteSpace: "nowrap" }}>Action</th>
+                      <th>Target</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(adminAudit ?? []).map((row) => (
+                      <tr key={row.id}>
+                        <td style={{ whiteSpace: "nowrap", fontSize: 12, color: "var(--steel)" }}>
+                          {formatRelativeTime(row.created_at)}
+                        </td>
+                        <td style={{ fontWeight: 600 }}>{row.user}</td>
+                        <td>
+                          <span className="pill pill-neutral mono" style={{ fontSize: 10.5 }}>
+                            {row.action}
+                          </span>
+                        </td>
+                        <td className="mono" style={{ fontSize: 12 }}>
+                          {row.target || "—"}
+                        </td>
+                      </tr>
+                    ))}
+                    {(adminAudit ?? []).length === 0 ? (
+                      <tr>
+                        <td colSpan={4} style={{ textAlign: "center", padding: 24, color: "var(--steel)" }}>
+                          No audit entries recorded yet.
+                        </td>
+                      </tr>
+                    ) : null}
+                  </tbody>
+                </table>
+              </div>
             </div>
           ) : null}
         </section>

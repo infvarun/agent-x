@@ -27,6 +27,7 @@ import type {
 } from "../types";
 import { Composer } from "../components/Composer";
 import { Icon } from "../components/Icons";
+import { PromptLibraryModal } from "../components/PromptLibraryModal";
 import { SidebarResizeHandle, useResizableSidebar } from "../components/ResizeHandle";
 import {
   CopilotActivityTimeline,
@@ -80,6 +81,7 @@ export function WorkspaceView({
   onMode,
   mascot,
   onChatActiveChange,
+  onBack,
   onConfigure,
   onSetupRequest,
 }: {
@@ -98,6 +100,7 @@ export function WorkspaceView({
   onMode: (mode: CopilotMode) => void;
   mascot?: ReactNode;
   onChatActiveChange?: (active: boolean) => void;
+  onBack: () => void;
   onConfigure: (app: TeamApp) => void;
   onSetupRequest: () => void;
 }) {
@@ -112,6 +115,20 @@ export function WorkspaceView({
   // Shared Conversation & Live Streaming Result state
   const [panelTab, setPanelTab] = useState<PanelTab>("Chat");
   const [input, setInput] = useState("");
+  const [promptGalleryOpen, setPromptGalleryOpen] = useState(false);
+
+  function prefillComposer(text: string, targetMode?: CopilotMode, targetAgent?: string) {
+    if (targetMode) onMode(targetMode);
+    if (targetAgent) onAgentSlug(targetAgent);
+    setInput(text);
+    window.setTimeout(() => {
+      const ta = document.querySelector<HTMLTextAreaElement>(".workspace-chat-col textarea");
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+    }, 30);
+  }
   const [activeConvId, setActiveConvId] = useState<number | null>(null);
   const [selectedMsgId, setSelectedMsgId] = useState<number | null>(null);
   const [streaming, setStreaming] = useState(false);
@@ -133,10 +150,10 @@ export function WorkspaceView({
   const [requestedTabSeq, setRequestedTabSeq] = useState(0);
   const [visRefreshKey, setVisRefreshKey] = useState(0);
   const copilotSidebar = useResizableSidebar({
-    storageKey: "optimus-sidebar-w:workspace",
-    defaultWidth: 400,
-    minWidth: 320,
-    maxWidth: 740,
+    storageKey: "optimus-sidebar-w:workspace-v2",
+    defaultWidth: 500,
+    minWidth: 470,
+    maxWidth: 760,
     maxViewportRatio: 0.58,
     minLeftWidth: 360,
   });
@@ -176,15 +193,29 @@ export function WorkspaceView({
           { id: "env-production", name: "Production", color: "#0000c9" },
           { id: "env-staging", name: "Staging", color: "#d97706" },
         ];
+  const appAgentsUrl = app
+    ? `/api/agents?app_id=${app.id}${team ? `&team_id=${team.id}` : ""}`
+    : team
+      ? `/api/agents?team_id=${team.id}`
+      : null;
+  const { data: scopedAgents } = useSWR<AgentDefinition[]>(appAgentsUrl, apiGet);
+  const allWorkspaceAgents = scopedAgents && scopedAgents.length > 0 ? scopedAgents : agents;
+
   const appEnabledAgents = (() => {
     const allowed = app?.config?.enabled_agents;
-    if (!Array.isArray(allowed) || allowed.length === 0) return agents;
+    if (!Array.isArray(allowed) || allowed.length === 0) return allWorkspaceAgents;
     const set = new Set(allowed);
     set.add("prime");
     set.add("visualizer");
-    return agents.filter((a) => set.has(a.slug));
+    // Always keep custom agents explicitly scoped to this team or application selectable in Command Center
+    return allWorkspaceAgents.filter(
+      (a) =>
+        set.has(a.slug) ||
+        (a.kind === "custom" && (a.scope_app_id === app?.id || (team && a.scope_team_id === team.id))),
+    );
   })();
-  const activeAgentObj = appEnabledAgents.find((a) => a.slug === agentSlug) || agents.find((a) => a.slug === agentSlug);
+  const activeAgentObj =
+    appEnabledAgents.find((a) => a.slug === agentSlug) || allWorkspaceAgents.find((a) => a.slug === agentSlug);
 
   // Reset conversation & default environment when switching apps
   useEffect(() => {
@@ -657,13 +688,13 @@ export function WorkspaceView({
     const target = visPickerTurn;
     if (!target || streaming) return;
     const stylePrompts: Record<typeof choice, string> = {
-      auto: "Choose the best MermaidJS + GSAP visualization for the solution above and generate it in solution-visual.html.",
+      auto: "Choose the best interactive visualization for the solution above and generate it in solution-visual.html.",
       sequence:
-        "Create an interactive MermaidJS + GSAP Sequence Diagram for the solution above (visual_type='sequence', filename='solution-visual.html').",
+        "Create an interactive Sequence Diagram for the solution above (visual_type='sequence', filename='solution-visual.html').",
       flowchart:
-        "Create an interactive MermaidJS + GSAP Flowchart for the solution above (visual_type='flowchart', filename='solution-visual.html').",
+        "Create an interactive Flowchart for the solution above (visual_type='flowchart', filename='solution-visual.html').",
       infographic:
-        "Create an interactive GSAP Animated Infographic for the solution above (visual_type='infographic', filename='solution-visual.html').",
+        "Create an Animated Infographic for the solution above (visual_type='infographic', filename='solution-visual.html').",
     };
 
     onMode("Agent");
@@ -706,6 +737,7 @@ export function WorkspaceView({
       diagram: meta.diagram ?? [],
       toolTrace: meta.tool_trace ?? [],
       activities: meta.activities ?? [],
+      workflowSteps: meta.workflow_run?.steps ?? [],
       todo: meta.todo ?? null,
       sessionPermissions,
       artifacts: [...(meta.artifacts ?? []), ...liveArtifacts],
@@ -759,6 +791,7 @@ export function WorkspaceView({
       diagram: meta.diagram ?? [],
       toolTrace: meta.tool_trace ?? [],
       activities: meta.activities ?? [],
+      workflowSteps: meta.workflow_run?.steps ?? [],
       todo: meta.todo ?? null,
       sessionPermissions,
       artifacts: [...(meta.artifacts ?? []), ...extraBrowserFrames],
@@ -818,9 +851,14 @@ export function WorkspaceView({
           <>
             <div className="workspace-top">
               <div>
-                <div className="eyebrow">
-                  <span className="eyebrow-dot" /> {team ? `${team.name} / ` : ""}
-                  {app.name} ({app.number} · {app.kind})
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 6 }}>
+                  <button type="button" className="btn-back" onClick={onBack}>
+                    <Icon name="back" size={14} /> Back
+                  </button>
+                  <div className="eyebrow" style={{ margin: 0 }}>
+                    <span className="eyebrow-dot" /> {team ? `${team.name} / ` : ""}
+                    {app.name} ({app.number} · {app.kind})
+                  </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
                   {/* Page 8 item 8: Time-of-day greeting */}
@@ -1286,7 +1324,7 @@ export function WorkspaceView({
                           type="button"
                           className="starter-chip"
                           onClick={() =>
-                            sendPrompt(
+                            prefillComposer(
                               `Investigate ${selectedIncident.number} using ServiceNow, Dynatrace metrics, and our runbook.`,
                             )
                           }
@@ -1296,12 +1334,12 @@ export function WorkspaceView({
                         <button
                           type="button"
                           className="starter-chip"
-                          onClick={() => {
-                            onMode("Agent");
-                            setInput(
+                          onClick={() =>
+                            prefillComposer(
                               `Investigate ${selectedIncident.number} and add a concise work note summarizing root cause.`,
-                            );
-                          }}
+                              "Agent",
+                            )
+                          }
                         >
                           Draft work note (Agent)
                         </button>
@@ -1311,74 +1349,74 @@ export function WorkspaceView({
                         <button
                           type="button"
                           className="starter-chip"
-                          onClick={() => {
-                            onMode("Agent");
-                            onAgentSlug("analyzer");
-                            void sendPrompt(
+                          onClick={() =>
+                            prefillComposer(
                               "Write and run a Dynatrace DQL query to inspect ERROR and WARN logs for this application, identify the top failing component, and summarize findings in a table.",
                               "Agent",
                               "analyzer",
-                            );
-                          }}
+                            )
+                          }
                         >
                           Analyze Dynatrace logs (DQL)
                         </button>
                         <button
                           type="button"
                           className="starter-chip"
-                          onClick={() => {
-                            onMode("Agent");
-                            onAgentSlug("data-analyst");
-                            void sendPrompt(
+                          onClick={() =>
+                            prefillComposer(
                               "Inspect the live database schema and run a read-only PostgreSQL CTE query with window functions ranking ServiceNow incidents by priority and assignment group.",
                               "Agent",
                               "data-analyst",
-                            );
-                          }}
+                            )
+                          }
                         >
                           SQL data analysis
                         </button>
                         <button
                           type="button"
                           className="starter-chip"
-                          onClick={() => {
-                            onMode("Agent");
-                            void sendPrompt(
+                          onClick={() =>
+                            prefillComposer(
                               "Fetch all ServiceNow incidents (state='all') and write a downloadable CSV file named incidents-report.csv containing every returned incident with columns: number, short_description, priority, state, assigned_to.",
                               "Agent",
-                            );
-                          }}
+                            )
+                          }
                         >
                           Export incidents CSV
                         </button>
                         <button
                           type="button"
                           className="starter-chip"
-                          onClick={() => {
-                            onMode("Agent");
-                            void sendPrompt(
+                          onClick={() =>
+                            prefillComposer(
                               "Open http://localhost:8443 in the browser, take a screenshot, and verify there are no console or HTTP errors.",
                               "Agent",
-                            );
-                          }}
+                            )
+                          }
                         >
                           Browse &amp; check live UI
                         </button>
                         <button
                           type="button"
                           className="starter-chip"
-                          onClick={() => {
-                            onMode("Agent");
-                            void sendPrompt(
+                          onClick={() =>
+                            prefillComposer(
                               "Run a non-destructive bash diagnostic command in the sandbox to write the current date and sandbox directory listing to diag.txt.",
                               "Agent",
-                            );
-                          }}
+                            )
+                          }
                         >
                           Run sandboxed diagnostic
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      className="starter-chip-more"
+                      onClick={() => setPromptGalleryOpen(true)}
+                    >
+                      Show more <Icon name="arrow" size={12} />
+                    </button>
                   </div>
                 </div>
               ) : null}
@@ -1457,7 +1495,7 @@ export function WorkspaceView({
                           <Icon name="layout" size={11} />
                         </span>
                         <strong>Visualizer Agent</strong>
-                        <span>MermaidJS + GSAP</span>
+                        <span>Interactive Visual Studio</span>
                       </div>
                       <CopilotActivityTimeline
                         activities={liveActivities}
@@ -1480,7 +1518,7 @@ export function WorkspaceView({
                 <div className="sidebar-vis-card" role="region" aria-label="Visualizer Agent visual style picker">
                   <div className="sidebar-vis-head">
                     <span className="sidebar-vis-badge">
-                      <Icon name="layout" size={14} /> Visualizer Agent · MermaidJS + GSAP
+                      <Icon name="layout" size={14} /> Visualizer Agent · Interactive Studio
                     </span>
                     <button
                       type="button"
@@ -1509,7 +1547,7 @@ export function WorkspaceView({
                       <span>
                         <span className="sidebar-vis-opt-title">Let Prime Decide (Recommended)</span>
                         <span className="sidebar-vis-opt-sub">
-                          Visualizer Agent picks the ideal MermaidJS + GSAP layout for this solution
+                          Visualizer Agent picks the ideal interactive layout for this solution
                         </span>
                       </span>
                     </button>
@@ -1557,7 +1595,7 @@ export function WorkspaceView({
                       <span>
                         <span className="sidebar-vis-opt-title">Animated Infographic</span>
                         <span className="sidebar-vis-opt-sub">
-                          GSAP KPI stat counters, workflow stage cards &amp; executive highlights
+                          Animated KPI stat counters, workflow stage cards &amp; executive highlights
                         </span>
                       </span>
                     </button>
@@ -1690,6 +1728,11 @@ export function WorkspaceView({
           </div>
         </div>
       </aside>
+      <PromptLibraryModal
+        open={promptGalleryOpen}
+        onClose={() => setPromptGalleryOpen(false)}
+        onUsePrompt={(text, m) => prefillComposer(text, m)}
+      />
     </main>
   );
 }

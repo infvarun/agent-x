@@ -43,6 +43,15 @@ def _ensure_schema_columns() -> None:
         ("modelprovider", "azure_api_version", "VARCHAR NOT NULL DEFAULT ''"),
         ("vaultsecret", "scope_env", "VARCHAR NOT NULL DEFAULT ''"),
         ("vaultsecret", "scope_user_id", "INTEGER"),
+        ("agentdefinition", "visibility", "VARCHAR NOT NULL DEFAULT 'global'"),
+        ("agentdefinition", "approval_status", "VARCHAR NOT NULL DEFAULT 'approved'"),
+        ("agentdefinition", "created_by_user_id", "INTEGER"),
+        (
+            "agentdefinition",
+            "canvas_config",
+            "JSON NOT NULL DEFAULT '{}'" if dialect == "postgresql" else "JSON DEFAULT '{}'",
+        ),
+        ("approvalrequest", "agent_id", "INTEGER"),
     ]
     with engine.begin() as conn:
         for table, column, ddl in migrations:
